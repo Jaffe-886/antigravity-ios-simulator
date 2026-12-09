@@ -64,6 +64,7 @@ export class SimulatorManager {
     this.annotations = [];
     this.savedScreenshots = new Map(); // id -> { path, mimeType, deviceName, timestamp }
     this.lastOcrItems = [];
+    this.accurateOcrSupported = null; // null=未探测, true=支持精准中文, false=已熔断降级 .fast
 
     this.reviews = this._loadReviews();
     // 启动时自动清理过期的历史截图与录屏，防止磁盘无限膨胀
@@ -671,13 +672,33 @@ export class SimulatorManager {
     return { ok: true };
   }
 
+  // 执行 sim-vision：首次自动 2.5s 熔断探测 --accurate 中文高精度模式，不可用则永久降级 .fast（300ms）
+  async _execVision(visionBin, baseArgs) {
+    if (this.accurateOcrSupported !== false) {
+      try {
+        const { stdout } = await execFileAsync(visionBin, [...baseArgs, "--accurate"], {
+          maxBuffer: 8 * 1024 * 1024,
+          timeout: 2500,
+        });
+        this.accurateOcrSupported = true;
+        return JSON.parse(stdout);
+      } catch {
+        this.accurateOcrSupported = false;
+      }
+    }
+    const { stdout } = await execFileAsync(visionBin, baseArgs, {
+      maxBuffer: 8 * 1024 * 1024,
+      timeout: 15_000,
+    });
+    return JSON.parse(stdout);
+  }
+
   // 使用 macOS 原生 Vision OCR 识别屏幕元素，并可选生成 Set-of-Mark (@t1/@t2) 与坐标网格标注图
   async inspectScreen(udid, { som = false, grid = false, useLiveFrame = true } = {}) {
     const { visionBin } = await this.ensureBinaries();
     let imgPath = "";
     let cleanupTmp = false;
 
-    // 优先使用实时流最新帧（速度极快 ~5ms），若无流帧则调用 simctl 截图
     if (useLiveFrame && this.latestFrame && Date.now() - this.latestFrameTime < 3000) {
       imgPath = path.join(this.screenshotDir, `ocr-live-${Date.now()}.jpg`);
       fs.writeFileSync(imgPath, this.latestFrame);
@@ -699,11 +720,7 @@ export class SimulatorManager {
     }
 
     try {
-      const { stdout } = await execFileAsync(visionBin, args, {
-        maxBuffer: 8 * 1024 * 1024,
-        timeout: 15_000,
-      });
-      const parsed = JSON.parse(stdout);
+      const parsed = await this._execVision(visionBin, args);
       const items = Array.isArray(parsed.items) ? parsed.items : [];
       this.lastOcrItems = items;
 
@@ -714,6 +731,7 @@ export class SimulatorManager {
 
       return {
         items,
+        ocrMode: parsed.ocrMode || "fast",
         width: parsed.width || 0,
         height: parsed.height || 0,
         overlayPath: outOverlayPath,
@@ -743,15 +761,12 @@ export class SimulatorManager {
     }
 
     try {
-      const { stdout } = await execFileAsync(visionBin, ["elements", imgPath], {
-        maxBuffer: 8 * 1024 * 1024,
-        timeout: 15_000,
-      });
-      const parsed = JSON.parse(stdout);
+      const parsed = await this._execVision(visionBin, ["elements", imgPath]);
       const items = Array.isArray(parsed.items) ? parsed.items : [];
       this.lastOcrItems = items;
       return {
         ok: true,
+        ocrMode: parsed.ocrMode || "fast",
         elements: items,
         pointWidth: this.streamMeta.pointWidth || 393,
         pointHeight: this.streamMeta.pointHeight || 852,
