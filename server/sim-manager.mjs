@@ -13,6 +13,8 @@ import { WebSocketServer } from "ws";
 const execFileAsync = promisify(execFile);
 
 const UDID_RE = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/;
+const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
+const BUNDLE_ID_RE = /^[A-Za-z0-9._-]+$/;
 
 // ASCII 字符到 USB HID Usage Code 的映射表（用于 sim_type 文本输入）
 const ASCII_TO_HID = (() => {
@@ -57,7 +59,16 @@ export class SimulatorManager {
     fs.mkdirSync(this.binDir, { recursive: true });
     fs.mkdirSync(this.screenshotDir, { recursive: true });
     fs.mkdirSync(this.recordingDir, { recursive: true });
+
+    // 标注与截图索引必须在 _loadReviews() 之前初始化
+    this.annotations = [];
+    this.savedScreenshots = new Map(); // id -> { path, mimeType, deviceName, timestamp }
+    this.lastOcrItems = [];
+    this.accurateOcrSupported = null; // null=未探测, true=支持精准中文, false=已熔断降级 .fast
+
     this.reviews = this._loadReviews();
+    // 启动时自动清理过期的历史截图与录屏，防止磁盘无限膨胀
+    this._pruneStorage();
 
     // 运行时进程与帧状态
     this.captureProc = null;
@@ -86,11 +97,6 @@ export class SimulatorManager {
       frameBytes: 0,
       error: "",
     };
-
-    // 标注存储（服务端持久化，避免 iframe 重载丢失）
-    this.annotations = [];
-    this.savedScreenshots = new Map(); // id -> { path, mimeType, deviceName, timestamp }
-    this.lastOcrItems = []; // 最近一次 Vision OCR 识别结果（用于 @t1/@t2 极速语义点击）
 
     // 本地高速 WebSocket 桥接服务
     this.wsToken = crypto.randomBytes(24).toString("hex");
@@ -579,7 +585,7 @@ export class SimulatorManager {
   }
 
   // ============================================================================
-  // 跨页面 UI 评审清单持久化（吸收自 Leaf 本地持久化评审流）
+  // 跨页面 UI 评审清单持久化
   // ============================================================================
 
   _loadReviews() {
@@ -666,13 +672,33 @@ export class SimulatorManager {
     return { ok: true };
   }
 
+  // 执行 sim-vision：首次自动 2.5s 熔断探测 --accurate 中文高精度模式，不可用则永久降级 .fast（300ms）
+  async _execVision(visionBin, baseArgs) {
+    if (this.accurateOcrSupported !== false) {
+      try {
+        const { stdout } = await execFileAsync(visionBin, [...baseArgs, "--accurate"], {
+          maxBuffer: 8 * 1024 * 1024,
+          timeout: 2500,
+        });
+        this.accurateOcrSupported = true;
+        return JSON.parse(stdout);
+      } catch {
+        this.accurateOcrSupported = false;
+      }
+    }
+    const { stdout } = await execFileAsync(visionBin, baseArgs, {
+      maxBuffer: 8 * 1024 * 1024,
+      timeout: 15_000,
+    });
+    return JSON.parse(stdout);
+  }
+
   // 使用 macOS 原生 Vision OCR 识别屏幕元素，并可选生成 Set-of-Mark (@t1/@t2) 与坐标网格标注图
   async inspectScreen(udid, { som = false, grid = false, useLiveFrame = true } = {}) {
     const { visionBin } = await this.ensureBinaries();
     let imgPath = "";
     let cleanupTmp = false;
 
-    // 优先使用实时流最新帧（速度极快 ~5ms），若无流帧则调用 simctl 截图
     if (useLiveFrame && this.latestFrame && Date.now() - this.latestFrameTime < 3000) {
       imgPath = path.join(this.screenshotDir, `ocr-live-${Date.now()}.jpg`);
       fs.writeFileSync(imgPath, this.latestFrame);
@@ -694,11 +720,7 @@ export class SimulatorManager {
     }
 
     try {
-      const { stdout } = await execFileAsync(visionBin, args, {
-        maxBuffer: 8 * 1024 * 1024,
-        timeout: 15_000,
-      });
-      const parsed = JSON.parse(stdout);
+      const parsed = await this._execVision(visionBin, args);
       const items = Array.isArray(parsed.items) ? parsed.items : [];
       this.lastOcrItems = items;
 
@@ -709,6 +731,7 @@ export class SimulatorManager {
 
       return {
         items,
+        ocrMode: parsed.ocrMode || "fast",
         width: parsed.width || 0,
         height: parsed.height || 0,
         overlayPath: outOverlayPath,
@@ -738,15 +761,12 @@ export class SimulatorManager {
     }
 
     try {
-      const { stdout } = await execFileAsync(visionBin, ["elements", imgPath], {
-        maxBuffer: 8 * 1024 * 1024,
-        timeout: 15_000,
-      });
-      const parsed = JSON.parse(stdout);
+      const parsed = await this._execVision(visionBin, ["elements", imgPath]);
       const items = Array.isArray(parsed.items) ? parsed.items : [];
       this.lastOcrItems = items;
       return {
         ok: true,
+        ocrMode: parsed.ocrMode || "fast",
         elements: items,
         pointWidth: this.streamMeta.pointWidth || 393,
         pointHeight: this.streamMeta.pointHeight || 852,
@@ -1095,11 +1115,58 @@ export class SimulatorManager {
     }
   }
 
+  // 统一 simctl 调用入口
+  _simctl(args, opts = {}) {
+    return execFileAsync("/usr/bin/xcrun", ["simctl", ...args], {
+      maxBuffer: 10 * 1024 * 1024,
+      timeout: 30_000,
+      ...opts,
+    });
+  }
+
+  // 自动清理过期截图与录屏（保护 reviews.json 仍在引用的文件）
+  _pruneStorage() {
+    const protectedPaths = new Set(
+      (this.reviews || []).map((r) => r.imagePath).filter(Boolean)
+    );
+    this._pruneDir(this.screenshotDir, 25, protectedPaths);
+    this._pruneDir(this.recordingDir, 15, protectedPaths);
+  }
+
+  _pruneDir(dir, maxFiles, protectedPaths) {
+    try {
+      const entries = fs
+        .readdirSync(dir)
+        .map((name) => {
+          const full = path.join(dir, name);
+          try {
+            const st = fs.statSync(full);
+            return st.isFile() ? { full, mtime: st.mtimeMs } : null;
+          } catch {
+            return null;
+          }
+        })
+        .filter(Boolean)
+        .sort((a, b) => b.mtime - a.mtime);
+
+      for (const item of entries.slice(maxFiles)) {
+        if (protectedPaths.has(item.full)) continue;
+        try { fs.unlinkSync(item.full); } catch {}
+      }
+    } catch {
+      // 忽略目录扫描错误
+    }
+  }
+
   // 打开 Deep Link / URL
   async openUrl(url, udid) {
+    const clean = String(url || "").trim();
+    if (!URL_SCHEME_RE.test(clean)) {
+      throw new Error("无效的 URL 格式，需包含协议头（如 https:// 或 myapp://）");
+    }
     const target = await this.resolveTargetUDID(udid);
-    await execFileAsync("/usr/bin/xcrun", ["simctl", "openurl", target, url]);
-    return { ok: true, url, udid: target };
+    await this._simctl(["openurl", target, clean]);
+    return { ok: true, url: clean, udid: target };
   }
 
   // 模拟 GPS 定位
@@ -1196,20 +1263,22 @@ export class SimulatorManager {
   }
 
   async launchApp(bundleId, udid) {
+    if (!BUNDLE_ID_RE.test(String(bundleId || ""))) throw new Error("无效的 Bundle ID");
     const target = await this.resolveTargetUDID(udid);
-    const { stdout } = await execFileAsync("/usr/bin/xcrun", ["simctl", "launch", target, bundleId]);
+    const { stdout } = await this._simctl(["launch", target, bundleId]);
     return { ok: true, bundleId, output: stdout.trim() };
   }
 
   async terminateApp(bundleId, udid) {
+    if (!BUNDLE_ID_RE.test(String(bundleId || ""))) throw new Error("无效的 Bundle ID");
     const target = await this.resolveTargetUDID(udid);
-    await execFileAsync("/usr/bin/xcrun", ["simctl", "terminate", target, bundleId]);
+    await this._simctl(["terminate", target, bundleId]);
     return { ok: true, bundleId };
   }
 
   async installApp(appPath, udid) {
     const target = await this.resolveTargetUDID(udid);
-    await execFileAsync("/usr/bin/xcrun", ["simctl", "install", target, appPath], { timeout: 60_000 });
+    await this._simctl(["install", target, appPath], { timeout: 60_000 });
     return { ok: true, appPath, udid: target };
   }
 
@@ -1220,7 +1289,7 @@ export class SimulatorManager {
     const ext = format === "jpeg" ? "jpg" : "png";
     const filePath = path.join(this.screenshotDir, `${id}.${ext}`);
 
-    await execFileAsync("/usr/bin/xcrun", ["simctl", "io", target, "screenshot", `--type=${format}`, filePath], {
+    await this._simctl(["io", target, "screenshot", `--type=${format}`, filePath], {
       timeout: 15_000,
     });
     const bytes = fs.readFileSync(filePath);
@@ -1235,11 +1304,11 @@ export class SimulatorManager {
       size: bytes.length,
     };
     this.savedScreenshots.set(id, meta);
-    // 最多保留最近 20 张截图索引，防止内存增长
-    if (this.savedScreenshots.size > 20) {
+    if (this.savedScreenshots.size > 25) {
       const oldestKey = this.savedScreenshots.keys().next().value;
       this.savedScreenshots.delete(oldestKey);
     }
+    this._pruneStorage();
     return { ...meta, base64: bytes.toString("base64") };
   }
 

@@ -48,8 +48,7 @@ func resizeForOCR(_ image: CGImage, maxWidth: Int = 720) -> CGImage {
     return ctx.makeImage() ?? image
 }
 
-func runOCR(image: CGImage) -> [OcrItem] {
-    let ocrImg = resizeForOCR(image, maxWidth: 720)
+func performTextRequest(_ image: CGImage, accurate: Bool) -> [OcrItem] {
     var rawItems: [(text: String, conf: Double, bx: Double, by: Double, bw: Double, bh: Double)] = []
     let request = VNRecognizeTextRequest { req, _ in
         guard let obs = req.results as? [VNRecognizedTextObservation] else { return }
@@ -65,11 +64,14 @@ func runOCR(image: CGImage) -> [OcrItem] {
             rawItems.append((text, Double(top.confidence), bx, by, bw, bh))
         }
     }
-    request.recognitionLevel = .fast
-    request.usesLanguageCorrection = false
+    request.recognitionLevel = accurate ? .accurate : .fast
+    request.usesLanguageCorrection = accurate
+    if accurate {
+        request.recognitionLanguages = ["zh-Hans", "en-US"]
+    }
     request.minimumTextHeight = 0.012
 
-    let handler = VNImageRequestHandler(cgImage: ocrImg, options: [:])
+    let handler = VNImageRequestHandler(cgImage: image, options: [:])
     try? handler.perform([request])
 
     rawItems.sort { a, b in
@@ -91,6 +93,16 @@ func runOCR(image: CGImage) -> [OcrItem] {
             boxH: (it.bh * 10000).rounded() / 10000
         )
     }
+}
+
+var usedOcrMode = "fast"
+
+let useAccurate = CommandLine.arguments.contains("--accurate")
+
+func runOCR(image: CGImage) -> [OcrItem] {
+    let ocrImg = resizeForOCR(image, maxWidth: 720)
+    usedOcrMode = useAccurate ? "accurate" : "fast"
+    return performTextRequest(ocrImg, accurate: useAccurate)
 }
 
 // 结合矩形控件检测（卡片/按钮/输入框）与文字框，用于 DevTools 风格悬停元素审查
@@ -287,11 +299,14 @@ if mode == "som", args.count >= 4, !args[3].hasPrefix("--") {
 struct Output: Codable {
     let width: Int
     let height: Int
+    let ocrMode: String
     let items: [OcrItem]
     let outPath: String
 }
 
 let enc = JSONEncoder()
-if let data = try? enc.encode(Output(width: img.width, height: img.height, items: items, outPath: outPath)) {
+if let data = try? enc.encode(Output(width: img.width, height: img.height, ocrMode: usedOcrMode, items: items, outPath: outPath)) {
     FileHandle.standardOutput.write(data)
 }
+fflush(stdout)
+_exit(0)
