@@ -1,10 +1,12 @@
 {
   "name": "antigravity-ios-simulator",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "type": "module",
   "private": true,
   "scripts": {
-    "build:ui": "node build-ui.mjs"
+    "build:ui": "node build-ui.mjs",
+    "test": "node test-smoke.mjs",
+    "harness": "node test-harness.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0",

@@ -1169,7 +1169,7 @@ function bindSlotEvents() {
   document.querySelectorAll("[data-app-kill]").forEach((b) => (b.onclick = () => runDeviceAction("terminate_app", { bundleId: b.dataset.appKill }).then(() => showToast("已终止应用"))));
 }
 
-// Leaf 风格标注快捷键
+// 标注模式快捷键（1-6 语义色标 / V 操作切页 / R 框选 / D 画笔 / A 箭头 / Cmd+Z 撤销）
 window.addEventListener("keydown", (e) => {
   if (!state.annotateMode || state.pendingAnn) return;
   const tag = (e.target?.tagName || "").toLowerCase();
