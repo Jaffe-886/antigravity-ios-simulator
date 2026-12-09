@@ -694,7 +694,7 @@ function updateSlots() {
       ...state.annotations.map((a) => `<div class="ann-chip" style="border-color:${a.color}66"><span style="color:${a.color};font-weight:700">#${a.index}</span><span class="ann-chip-text" title="${escapeHtml(a.comment)}">${escapeHtml(a.comment)}</span><button class="ann-chip-del" data-del-ann="${a.id}">×</button></div>`),
     ].join("");
     const canNext = state.annotateMode && state.drawTool !== "interact";
-    trays += `<div class="tray-bar"><div class="ann-chips">${chips}</div><div style="display:flex;gap:5px;flex-shrink:0;">${canNext ? `<button id="btn-ann-next-page" class="pill-btn">切页继续标</button>` : ""}<button id="btn-ann-save-review" class="pill-btn">加入评审单</button>${state.canUpdateContext ? `<button id="btn-ann-attach" class="icon-btn">附着上下文</button>` : ""}${state.canMessage ? `<button id="btn-ann-send" class="icon-btn primary">发给 AI 修复</button>` : ""}<button id="btn-ann-clear" class="icon-btn">清空</button></div></div>`;
+    trays += `<div class="tray-bar"><div class="ann-chips">${chips}</div><div style="display:flex;gap:5px;flex-shrink:0;">${canNext ? `<button id="btn-ann-next-page" class="pill-btn">切页继续标</button>` : ""}<button id="btn-ann-save-review" class="pill-btn">加入评审单</button>${state.canUpdateContext ? `<button id="btn-ann-attach" class="icon-btn">附着上下文</button>` : ""}${state.canMessage ? `<button id="btn-ann-send" class="icon-btn primary">发给 AI 修复</button>` : `<button id="btn-ann-copy" class="icon-btn primary">复制标注</button>`}<button id="btn-ann-clear" class="icon-btn">清空</button></div></div>`;
   }
   document.getElementById("slot-trays").innerHTML = trays;
 
@@ -739,6 +739,7 @@ function bindPersistentCanvasEvents() {
   let wheelLock = false;
   let dragStart = null;
   let draftEl = null;
+  let liveStrokeEl = null;
 
   const getNormPt = (cx, cy) => {
     const r = canvasEl.getBoundingClientRect();
@@ -799,6 +800,15 @@ function bindPersistentCanvasEvents() {
       const stroke = { id: `st-${Date.now()}`, type: state.drawTool, color: col.color, tag: col.tag, points: [pt] };
       state.strokes.push(stroke);
       dragStart = stroke;
+      // 增量创建单个 SVG 节点，避免 120Hz 拖拽时重写整个 SVG
+      const svg = document.getElementById("sim-ink-svg");
+      liveStrokeEl = document.createElementNS("http://www.w3.org/2000/svg", stroke.type === "pen" ? "path" : "line");
+      liveStrokeEl.setAttribute("fill", "none");
+      liveStrokeEl.setAttribute("stroke", stroke.color);
+      liveStrokeEl.setAttribute("stroke-width", "0.9");
+      liveStrokeEl.setAttribute("stroke-linecap", "round");
+      liveStrokeEl.setAttribute("stroke-linejoin", "round");
+      svg.appendChild(liveStrokeEl);
       canvasEl.setPointerCapture(e.pointerId);
       return;
     }
@@ -831,9 +841,21 @@ function bindPersistentCanvasEvents() {
     const pt = getNormPt(e.clientX, e.clientY);
     if (state.inspectMode && !dragStart) { showHover(hitTest(pt)); return; }
     if (dragStart?.points) {
-      if (dragStart.type === "pen") dragStart.points.push(pt);
-      else dragStart.points = [dragStart.points[0], pt];
-      document.getElementById("sim-ink-svg").innerHTML = renderInkSvgMarkup(state.strokes);
+      if (dragStart.type === "pen") {
+        dragStart.points.push(pt);
+        if (liveStrokeEl) {
+          const d = dragStart.points.map((p, i) => `${i === 0 ? "M" : "L"}${(p.x * 100).toFixed(2)},${(p.y * 100).toFixed(2)}`).join(" ");
+          liveStrokeEl.setAttribute("d", d);
+        }
+      } else {
+        dragStart.points = [dragStart.points[0], pt];
+        if (liveStrokeEl) {
+          liveStrokeEl.setAttribute("x1", (dragStart.points[0].x * 100).toFixed(2));
+          liveStrokeEl.setAttribute("y1", (dragStart.points[0].y * 100).toFixed(2));
+          liveStrokeEl.setAttribute("x2", (pt.x * 100).toFixed(2));
+          liveStrokeEl.setAttribute("y2", (pt.y * 100).toFixed(2));
+        }
+      }
       return;
     }
     if (dragStart && draftEl) {
@@ -851,6 +873,7 @@ function bindPersistentCanvasEvents() {
     if (dragStart?.points) {
       if (dragStart.points.length < 2) state.strokes.pop();
       dragStart = null;
+      liveStrokeEl = null;
       updateSlots();
       return;
     }
@@ -1052,6 +1075,11 @@ function bindSlotEvents() {
   on("btn-ann-save-review", () => saveCurrentToReviewList());
   on("btn-ann-attach", () => sendOrAttachAnnotations(true));
   on("btn-ann-send", () => sendOrAttachAnnotations(false));
+  on("btn-ann-copy", async () => {
+    const md = buildPagesMarkdown(buildAllPagesBundle());
+    await navigator.clipboard?.writeText(md).catch(() => {});
+    showToast("标注 Markdown 已复制到剪贴板");
+  });
   on("btn-ann-clear", () => { state.archivedPages = []; state.annotations = []; state.strokes = []; callTool("app_sync_annotations", { annotations: [] }).catch(() => {}); updateSlots(); });
 
   // 评论确认浮窗
@@ -1109,7 +1137,12 @@ function bindSlotEvents() {
   document.querySelectorAll("[data-draw-tool]").forEach((b) => (b.onclick = () => switchAnnotateTool(b.dataset.drawTool)));
   document.querySelectorAll("[data-color-idx]").forEach((b) => (b.onclick = () => { state.activeColorIdx = Number(b.dataset.colorIdx); updateSlots(); }));
   document.querySelectorAll("[data-hw]").forEach((b) => (b.onclick = () => b.dataset.hw === "shake" ? runDeviceAction("shake").then(() => showToast("已触发摇一摇")) : sendInput({ type: "button-tap", name: b.dataset.hw })));
-  document.querySelectorAll("[data-del-ann]").forEach((b) => (b.onclick = () => { state.annotations = state.annotations.filter((a) => a.id !== b.dataset.delAnn); updateSlots(); }));
+  document.querySelectorAll("[data-del-ann]").forEach((b) => (b.onclick = () => {
+    const baseIdx = state.archivedPages.reduce((s, p) => s + (p.items?.length || 0), 0);
+    state.annotations = state.annotations.filter((a) => a.id !== b.dataset.delAnn).map((a, i) => ({ ...a, index: baseIdx + i + 1 }));
+    callTool("app_sync_annotations", { annotations: state.annotations }).catch(() => {});
+    updateSlots();
+  }));
   document.querySelectorAll("[data-del-page]").forEach((b) => (b.onclick = () => { state.archivedPages = state.archivedPages.filter((p) => p.pageIndex !== Number(b.dataset.delPage)).map((p, i) => ({ ...p, pageIndex: i + 1 })); updateSlots(); }));
   document.querySelectorAll("[data-dev-switch]").forEach((b) => (b.onclick = async () => { state.devicesPopoverOpen = false; const r = await callTool("app_select_device", { udid: b.dataset.devSwitch, boot: false }); if (r?.structuredContent) applySnapshot(r.structuredContent); }));
   document.querySelectorAll("[data-dev-boot]").forEach((b) => (b.onclick = async () => { const r = await callTool("app_select_device", { udid: b.dataset.devBoot, boot: true }); if (r?.structuredContent) applySnapshot(r.structuredContent); }));

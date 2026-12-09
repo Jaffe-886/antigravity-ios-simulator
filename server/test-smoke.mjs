@@ -1,0 +1,106 @@
+// test-smoke.mjs
+// 自动化回归测试套件：验证便携启动、MCP 协议、CSP 元数据、安全校验、评审单持久化与磁盘自动清理
+
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { SimulatorManager } from "./sim-manager.mjs";
+
+const PLUGIN_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), "ios-sim-test-"));
+
+console.log("1. 测试安全输入校验、评审单持久化与磁盘自动回收...");
+{
+  const sim = new SimulatorManager({ pluginRoot: PLUGIN_ROOT, dataDir: tmpData });
+
+  // 安全校验：非法 URL / 非法 Bundle ID 必须拒绝
+  await assert.rejects(() => sim.openUrl("not-a-url"), /无效的 URL/);
+  await assert.rejects(() => sim.launchApp("com.bad;rm -rf /"), /无效的 Bundle ID/);
+  await assert.rejects(() => sim.terminateApp("bad id with space"), /无效的 Bundle ID/);
+
+  // 评审单 CRUD + 持久化
+  const tinyPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+  const added = sim.addReview({ title: "测试页面", imageDataUrl: tinyPng, items: [{ index: 1, comment: "按钮偏左" }], strokeCount: 1 });
+  assert.ok(added.id && fs.existsSync(added.imagePath));
+
+  // 写入 30 个过期临时文件，验证自动清理保留 25 个且不误删评审单引用的截图
+  for (let i = 0; i < 30; i++) {
+    const f = path.join(sim.screenshotDir, `old-${i}.jpg`);
+    fs.writeFileSync(f, "x");
+    const past = (Date.now() - (40 - i) * 1000) / 1000;
+    fs.utimesSync(f, past, past);
+  }
+  sim._pruneStorage();
+  assert.ok(fs.existsSync(added.imagePath), "受保护的评审单截图不应被清理");
+  assert.ok(fs.readdirSync(sim.screenshotDir).length <= 26, "超出配额的旧截图应被自动清理");
+
+  // 重建实例验证持久化恢复
+  const sim2 = new SimulatorManager({ pluginRoot: PLUGIN_ROOT, dataDir: tmpData });
+  assert.equal(sim2.listReviews().length, 1);
+  assert.equal(sim2.listReviews()[0].title, "测试页面");
+  sim2.toggleReviewStatus(added.id);
+  assert.equal(sim2.listReviews()[0].status, "resolved");
+  sim2.deleteReview(added.id);
+  assert.equal(sim2.listReviews().length, 0);
+  sim.dispose();
+  sim2.dispose();
+  console.log("   PASS: 安全校验、评审单持久化、受保护磁盘清理全部通过");
+}
+
+console.log("2. 测试便携启动脚本 (bin/start-server.sh) 与 MCP 完整协议握手...");
+await new Promise((resolve, reject) => {
+  const proc = spawn("bash", [path.join(PLUGIN_ROOT, "bin", "start-server.sh"), `--data_dir=${tmpData}`], {
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let buf = "";
+  const timer = setTimeout(() => {
+    proc.kill("SIGTERM");
+    reject(new Error("MCP 协议测试超时"));
+  }, 8000);
+
+  proc.stdout.on("data", (d) => {
+    buf += d.toString("utf8");
+    const lines = buf.split("\n");
+    buf = lines.pop() || "";
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      const msg = JSON.parse(line);
+      if (msg.id === 1) {
+        assert.equal(msg.result?.serverInfo?.name, "antigravity-ios-simulator");
+        proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+        proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) + "\n");
+      } else if (msg.id === 2) {
+        const tools = msg.result?.tools || [];
+        assert.ok(tools.length >= 30, `工具数应 >= 30，实际 ${tools.length}`);
+        const openTool = tools.find((t) => t.name === "open_simulator");
+        const eps = openTool?._meta?.["com.google.antigravity/ui"]?.entrypoints || [];
+        assert.equal(eps.length, 2, "open_simulator 应注册 aux_pane 与 global 双入口");
+        proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "ui://ios-simulator/app.html" } }) + "\n");
+      } else if (msg.id === 3) {
+        const content = msg.result?.contents?.[0];
+        assert.equal(content?.mimeType, "text/html;profile=mcp-app");
+        assert.ok((content?.text || "").includes("sim-canvas"), "UI HTML 应包含持久化 #sim-canvas");
+        const domains = content?._meta?.ui?.csp?.connectDomains || [];
+        assert.ok(domains.some((u) => u.startsWith("ws://127.0.0.1:")), "resources/read 必须包含 WS CSP 放行");
+        clearTimeout(timer);
+        proc.kill("SIGTERM");
+        console.log(`   PASS: MCP 协议、双入口、单文件 UI 与 WS CSP 校验全部通过`);
+        resolve();
+      }
+    }
+  });
+
+  proc.stdin.write(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "smoke", version: "1.0" } },
+    }) + "\n"
+  );
+});
+
+fs.rmSync(tmpData, { recursive: true, force: true });
+console.log("ALL TESTS PASSED!");
