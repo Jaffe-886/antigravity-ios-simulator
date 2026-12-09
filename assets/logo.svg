@@ -1,0 +1,26 @@
+<svg width="128" height="128" viewBox="0 0 128 128" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="frameGrad" x1="28" y1="14" x2="100" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="screenGrad" x1="36" y1="22" x2="92" y2="106" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+  </defs>
+  <!-- 留出约 10% 边距 -->
+  <rect x="30" y="14" width="68" height="100" rx="16" fill="url(#frameGrad)"/>
+  <rect x="35" y="19" width="58" height="90" rx="12" fill="url(#screenGrad)"/>
+  <!-- 灵动岛 -->
+  <rect x="52" y="25" width="24" height="5.5" rx="2.75" fill="#020617"/>
+  <!-- 屏幕内高亮 UI 标注框 -->
+  <rect x="43" y="42" width="42" height="22" rx="6" fill="#38BDF8" fill-opacity="0.18" stroke="#38BDF8" stroke-width="2.5"/>
+  <circle cx="43" cy="42" r="7" fill="#38BDF8"/>
+  <path d="M43 39v6M40 42h6" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round"/>
+  <!-- 底部内容骨架条 -->
+  <rect x="43" y="72" width="28" height="5" rx="2.5" fill="#94A3B8" fill-opacity="0.7"/>
+  <rect x="43" y="82" width="40" height="5" rx="2.5" fill="#64748B" fill-opacity="0.5"/>
+  <!-- Home Indicator -->
+  <rect x="52" y="100" width="24" height="3.5" rx="1.75" fill="#E2E8F0" fill-opacity="0.85"/>
+</svg>

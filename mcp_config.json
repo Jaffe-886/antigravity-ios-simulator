@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "sim": {
+      "command": "/opt/homebrew/bin/node",
+      "args": [
+        "${PLUGIN_ROOT}/server/index.mjs",
+        "--data_dir=${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

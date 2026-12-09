@@ -1,0 +1,12 @@
+{
+  "name": "ios-simulator",
+  "displayName": "iOS Simulator",
+  "version": "1.0.0",
+  "description": "无头镜像 iOS 模拟器右侧栏与全屏交互面板，支持低延迟触控/键盘转发、UI 多点框选标注直通对话，以及 Agent 视觉调试工具集。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 iOS Simulator 面板并启动默认 iPhone 模拟器",
+    "截取当前 iOS 模拟器画面，检查界面排版和深色模式适配",
+    "在模拟器里打开我的 App 并测试核心交互流程"
+  ]
+}
