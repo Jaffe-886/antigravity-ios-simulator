@@ -13,6 +13,8 @@ import { WebSocketServer } from "ws";
 const execFileAsync = promisify(execFile);
 
 const UDID_RE = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/;
+const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
+const BUNDLE_ID_RE = /^[A-Za-z0-9._-]+$/;
 
 // ASCII 字符到 USB HID Usage Code 的映射表（用于 sim_type 文本输入）
 const ASCII_TO_HID = (() => {
@@ -58,6 +60,8 @@ export class SimulatorManager {
     fs.mkdirSync(this.screenshotDir, { recursive: true });
     fs.mkdirSync(this.recordingDir, { recursive: true });
     this.reviews = this._loadReviews();
+    // 启动时自动清理过期的历史截图与录屏，防止磁盘无限膨胀
+    this._pruneStorage();
 
     // 运行时进程与帧状态
     this.captureProc = null;
@@ -1095,11 +1099,58 @@ export class SimulatorManager {
     }
   }
 
+  // 统一 simctl 调用入口
+  _simctl(args, opts = {}) {
+    return execFileAsync("/usr/bin/xcrun", ["simctl", ...args], {
+      maxBuffer: 10 * 1024 * 1024,
+      timeout: 30_000,
+      ...opts,
+    });
+  }
+
+  // 自动清理过期截图与录屏（保护 reviews.json 仍在引用的文件）
+  _pruneStorage() {
+    const protectedPaths = new Set(
+      (this.reviews || []).map((r) => r.imagePath).filter(Boolean)
+    );
+    this._pruneDir(this.screenshotDir, 25, protectedPaths);
+    this._pruneDir(this.recordingDir, 15, protectedPaths);
+  }
+
+  _pruneDir(dir, maxFiles, protectedPaths) {
+    try {
+      const entries = fs
+        .readdirSync(dir)
+        .map((name) => {
+          const full = path.join(dir, name);
+          try {
+            const st = fs.statSync(full);
+            return st.isFile() ? { full, mtime: st.mtimeMs } : null;
+          } catch {
+            return null;
+          }
+        })
+        .filter(Boolean)
+        .sort((a, b) => b.mtime - a.mtime);
+
+      for (const item of entries.slice(maxFiles)) {
+        if (protectedPaths.has(item.full)) continue;
+        try { fs.unlinkSync(item.full); } catch {}
+      }
+    } catch {
+      // 忽略目录扫描错误
+    }
+  }
+
   // 打开 Deep Link / URL
   async openUrl(url, udid) {
+    const clean = String(url || "").trim();
+    if (!URL_SCHEME_RE.test(clean)) {
+      throw new Error("无效的 URL 格式，需包含协议头（如 https:// 或 myapp://）");
+    }
     const target = await this.resolveTargetUDID(udid);
-    await execFileAsync("/usr/bin/xcrun", ["simctl", "openurl", target, url]);
-    return { ok: true, url, udid: target };
+    await this._simctl(["openurl", target, clean]);
+    return { ok: true, url: clean, udid: target };
   }
 
   // 模拟 GPS 定位
@@ -1196,20 +1247,22 @@ export class SimulatorManager {
   }
 
   async launchApp(bundleId, udid) {
+    if (!BUNDLE_ID_RE.test(String(bundleId || ""))) throw new Error("无效的 Bundle ID");
     const target = await this.resolveTargetUDID(udid);
-    const { stdout } = await execFileAsync("/usr/bin/xcrun", ["simctl", "launch", target, bundleId]);
+    const { stdout } = await this._simctl(["launch", target, bundleId]);
     return { ok: true, bundleId, output: stdout.trim() };
   }
 
   async terminateApp(bundleId, udid) {
+    if (!BUNDLE_ID_RE.test(String(bundleId || ""))) throw new Error("无效的 Bundle ID");
     const target = await this.resolveTargetUDID(udid);
-    await execFileAsync("/usr/bin/xcrun", ["simctl", "terminate", target, bundleId]);
+    await this._simctl(["terminate", target, bundleId]);
     return { ok: true, bundleId };
   }
 
   async installApp(appPath, udid) {
     const target = await this.resolveTargetUDID(udid);
-    await execFileAsync("/usr/bin/xcrun", ["simctl", "install", target, appPath], { timeout: 60_000 });
+    await this._simctl(["install", target, appPath], { timeout: 60_000 });
     return { ok: true, appPath, udid: target };
   }
 
@@ -1220,7 +1273,7 @@ export class SimulatorManager {
     const ext = format === "jpeg" ? "jpg" : "png";
     const filePath = path.join(this.screenshotDir, `${id}.${ext}`);
 
-    await execFileAsync("/usr/bin/xcrun", ["simctl", "io", target, "screenshot", `--type=${format}`, filePath], {
+    await this._simctl(["io", target, "screenshot", `--type=${format}`, filePath], {
       timeout: 15_000,
     });
     const bytes = fs.readFileSync(filePath);
@@ -1235,11 +1288,11 @@ export class SimulatorManager {
       size: bytes.length,
     };
     this.savedScreenshots.set(id, meta);
-    // 最多保留最近 20 张截图索引，防止内存增长
-    if (this.savedScreenshots.size > 20) {
+    if (this.savedScreenshots.size > 25) {
       const oldestKey = this.savedScreenshots.keys().next().value;
       this.savedScreenshots.delete(oldestKey);
     }
+    this._pruneStorage();
     return { ...meta, base64: bytes.toString("base64") };
   }
 

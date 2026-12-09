@@ -1,9 +1,9 @@
 {
   "mcpServers": {
     "sim": {
-      "command": "/opt/homebrew/bin/node",
+      "command": "bash",
       "args": [
-        "${PLUGIN_ROOT}/server/index.mjs",
+        "${PLUGIN_ROOT}/bin/start-server.sh",
         "--data_dir=${PLUGIN_DATA}"
       ]
     }
