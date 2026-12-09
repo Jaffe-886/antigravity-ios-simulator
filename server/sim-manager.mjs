@@ -59,6 +59,12 @@ export class SimulatorManager {
     fs.mkdirSync(this.binDir, { recursive: true });
     fs.mkdirSync(this.screenshotDir, { recursive: true });
     fs.mkdirSync(this.recordingDir, { recursive: true });
+
+    // 标注与截图索引必须在 _loadReviews() 之前初始化
+    this.annotations = [];
+    this.savedScreenshots = new Map(); // id -> { path, mimeType, deviceName, timestamp }
+    this.lastOcrItems = [];
+
     this.reviews = this._loadReviews();
     // 启动时自动清理过期的历史截图与录屏，防止磁盘无限膨胀
     this._pruneStorage();
@@ -90,11 +96,6 @@ export class SimulatorManager {
       frameBytes: 0,
       error: "",
     };
-
-    // 标注存储（服务端持久化，避免 iframe 重载丢失）
-    this.annotations = [];
-    this.savedScreenshots = new Map(); // id -> { path, mimeType, deviceName, timestamp }
-    this.lastOcrItems = []; // 最近一次 Vision OCR 识别结果（用于 @t1/@t2 极速语义点击）
 
     // 本地高速 WebSocket 桥接服务
     this.wsToken = crypto.randomBytes(24).toString("hex");
