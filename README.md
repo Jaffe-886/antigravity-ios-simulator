@@ -21,6 +21,17 @@
 - Node.js 18+（内置 `bin/start-server.sh` 自动探测本机 Node 路径）
 - 至少已下载一个 iOS Simulator Runtime
 
+## 安装方式
+
+获得本私有仓库访问权限后，在终端执行：
+
+```bash
+git clone https://github.com/Jaffe-886/antigravity-ios-simulator.git ~/.gemini/config/plugins/ios-simulator
+cd ~/.gemini/config/plugins/ios-simulator/server && npm install --omit=dev
+```
+
+安装完成后**无需重启 Antigravity**，直接点击右侧栏 `+` 菜单选择 **iOS Simulator**（或从左侧边栏全屏打开）即可使用；首次打开会自动根据本机 Xcode 版本编译并缓存原生助手。
+
 ## 本地开发与验证
 
 ```bash
