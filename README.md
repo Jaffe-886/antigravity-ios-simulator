@@ -23,7 +23,7 @@
 
 ## 安装方式
 
-获得本私有仓库访问权限后，在终端执行：
+在终端执行以下两条命令：
 
 ```bash
 git clone https://github.com/Jaffe-886/antigravity-ios-simulator.git ~/.gemini/config/plugins/ios-simulator
@@ -31,6 +31,12 @@ cd ~/.gemini/config/plugins/ios-simulator/server && npm install --omit=dev
 ```
 
 安装完成后**无需重启 Antigravity**，直接点击右侧栏 `+` 菜单选择 **iOS Simulator**（或从左侧边栏全屏打开）即可使用；首次打开会自动根据本机 Xcode 版本编译并缓存原生助手。
+
+## 版权声明
+
+Copyright (c) 2026 Jaffe-886. **All Rights Reserved（非开源项目）**。
+
+本插件仅允许个人下载并在本机 Antigravity 中免费安装使用。未经版权所有者书面授权，严禁修改、二次分发、重新打包或用于任何商业用途，详见 [LICENSE](./LICENSE)。
 
 ## 本地开发与验证
 
