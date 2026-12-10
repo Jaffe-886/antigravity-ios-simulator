@@ -159,8 +159,12 @@ async function buildViewSnapshot({ autoBoot = false, udid = "" } = {}) {
   }
 
   let appearance = "light";
+  let slimInfo = null;
   if (devices.some((d) => d.state === "Booted")) {
-    appearance = await sim.getAppearance().catch(() => "light");
+    [appearance, slimInfo] = await Promise.all([
+      sim.getAppearance().catch(() => "light"),
+      sim.getSlimInfo(udid).catch(() => null),
+    ]);
   }
 
   return {
@@ -169,6 +173,7 @@ async function buildViewSnapshot({ autoBoot = false, udid = "" } = {}) {
     devices,
     streamMeta: sim.streamMeta,
     appearance,
+    slimInfo,
     quality: sim.quality,
     maxFps: sim.maxFps,
     annotations: sim.annotations,
@@ -342,6 +347,27 @@ server.registerTool(
     return {
       content: [{ type: "text", text: "ok" }],
       structuredContent: snapshot,
+    };
+  }
+);
+
+server.registerTool(
+  "app_slim_device",
+  {
+    title: "一键瘦身或恢复原厂模拟器后台服务",
+    inputSchema: {
+      enable: z.boolean(),
+      exceptCategories: z.array(z.string()).optional(),
+      udid: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ enable, exceptCategories = [], udid = "" }) => {
+    const res = await sim.setSlimMode({ udid, enable, exceptCategories, reboot: true });
+    const snapshot = await buildViewSnapshot({ autoBoot: false });
+    return {
+      content: [{ type: "text", text: "ok" }],
+      structuredContent: { ...snapshot, slimResult: res },
     };
   }
 );
@@ -1109,6 +1135,41 @@ server.registerTool(
       return { content: [{ type: "text", text: `已安装应用：${appPath}` }] };
     }
     return { content: [{ type: "text", text: "不支持的操作" }] };
+  }
+);
+
+server.registerTool(
+  "sim_slim",
+  {
+    title: "一键瘦身或恢复原厂 iOS 模拟器（最高降 78% 内存）",
+    description:
+      "通过原子写入 launchd disabled.plist 禁用 Siri/小组件/Spotlight/iCloud/健康/遥测等 ~170 个开发无关的后台服务并重启生效，大幅降低内存与进程数；可传 enable: false 一键恢复原厂，或用 exceptCategories 保留推送/内购/相册等指定分类。",
+    inputSchema: {
+      enable: z.boolean().describe("true 开启极速瘦身，false 恢复原厂全部后台服务"),
+      exceptCategories: z
+        .array(z.string())
+        .optional()
+        .describe("可选：瘦身时希望保留的分类 ID，如 ['store', 'photos', 'web', 'icloud', 'health']"),
+      udid: z.string().optional().describe("可选：目标模拟器 UDID"),
+    },
+  },
+  async ({ enable, exceptCategories = [], udid = "" }) => {
+    const res = await sim.setSlimMode({ udid, enable, exceptCategories, reboot: true });
+    const b = res.beforeStats;
+    const a = res.afterStats;
+    const diff =
+      b.ok && a.ok
+        ? `\n- 进程数：${b.processCount} → ${a.processCount}\n- 进程树内存：${(b.memoryMB / 1024).toFixed(2)} GB → ${(a.memoryMB / 1024).toFixed(2)} GB`
+        : "";
+    return {
+      content: [
+        {
+          type: "text",
+          text: `${enable ? "已开启极速瘦身模式" : "已恢复原厂后台服务"}（已禁用 ${res.status.disabledCount}/${res.status.managedTotal} 个后台服务）。${diff}`,
+        },
+      ],
+      structuredContent: res,
+    };
   }
 );
 

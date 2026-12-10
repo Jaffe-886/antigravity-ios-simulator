@@ -9,6 +9,14 @@ import path from "node:path";
 import os from "node:os";
 import http from "node:http";
 import { WebSocketServer } from "ws";
+import {
+  SLIM_CATEGORIES,
+  computeDesiredDisabled,
+  getAllManagedLabels,
+  getSlimStatus,
+  measureSimulatorStats,
+  writeDisabledStore,
+} from "./sim-slim.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -541,6 +549,68 @@ export class SimulatorManager {
 
     await this.ensureStreaming().catch(() => {});
     return { ok: true, hardReboot, target: this.targetUDID || this.streamMeta.deviceUDID };
+  }
+
+  // 查询当前模拟器的瘦身状态与实时进程/内存统计
+  async getSlimInfo(udid) {
+    try {
+      const target = await this.resolveTargetUDID(udid);
+      const status = getSlimStatus(target);
+      const stats = await measureSimulatorStats(target);
+      return { ok: true, ...status, stats };
+    } catch {
+      return {
+        ok: false,
+        isSlim: false,
+        disabledCount: 0,
+        managedTotal: getAllManagedLabels().size,
+        categories: SLIM_CATEGORIES.map((c) => ({ id: c.id, name: c.name, approxMB: c.approxMB, disabled: false })),
+        stats: { ok: false, processCount: 0, memoryMB: 0 },
+      };
+    }
+  }
+
+  // 一键开启极速瘦身或恢复原厂（原子写入 disabled.plist 并重启生效）
+  async setSlimMode({ udid = "", enable = true, exceptCategories = [], reboot = true } = {}) {
+    const target = await this.resolveTargetUDID(udid);
+    const beforeStats = await measureSimulatorStats(target);
+
+    if (reboot) {
+      this.stopCapture();
+      if (this.inputProc && !this.inputProc.killed) {
+        try { this.inputProc.kill("SIGTERM"); } catch {}
+      }
+      this.inputProc = null;
+      await this._simctl(["shutdown", target], { timeout: 20_000 }).catch(() => {});
+      await new Promise((r) => setTimeout(r, 500));
+    }
+
+    const managed = [...getAllManagedLabels()];
+    if (enable) {
+      const desired = computeDesiredDisabled(exceptCategories);
+      const toDisable = managed.filter((l) => desired.has(l));
+      const toEnable = managed.filter((l) => !desired.has(l));
+      writeDisabledStore(target, toDisable, toEnable);
+    } else {
+      writeDisabledStore(target, [], managed);
+    }
+
+    if (reboot) {
+      await this.bootDevice(target);
+      await this.ensureStreaming().catch(() => {});
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+
+    const status = getSlimStatus(target);
+    const afterStats = await measureSimulatorStats(target);
+    return {
+      ok: true,
+      enable,
+      udid: target,
+      status,
+      beforeStats,
+      afterStats,
+    };
   }
 
   // 保存前端录制的视频文件与 AI 时序分镜大图

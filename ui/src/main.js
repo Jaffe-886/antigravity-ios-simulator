@@ -23,6 +23,9 @@ const state = {
   devices: [],
   streamMeta: { status: "idle", deviceUDID: "", deviceName: "", pixelWidth: 0, pixelHeight: 0, pointWidth: 0, pointHeight: 0, scale: 3, fps: 0 },
   appearance: "light",
+  slimInfo: null,
+  slimKeepCats: [], // 瘦身时按需保留的分类 ID，如 ["store", "photos"]
+  slimBusy: false,
   statusBarDemo: false,
   paused: false,
   annotateMode: false,
@@ -124,6 +127,7 @@ function applySnapshot(snap) {
   if (Array.isArray(snap.devices)) state.devices = snap.devices;
   if (snap.streamMeta) state.streamMeta = { ...state.streamMeta, ...snap.streamMeta };
   if (snap.appearance) state.appearance = snap.appearance;
+  if (snap.slimInfo) state.slimInfo = snap.slimInfo;
   if (Array.isArray(snap.annotations)) state.annotations = snap.annotations;
   if (Array.isArray(snap.reviews)) state.reviews = snap.reviews;
   updateSlots();
@@ -654,9 +658,34 @@ function updateSlots() {
   // 5. 顶栏浮层（设备管理 / 评审清单）
   let popHtml = "";
   if (state.devicesPopoverOpen) {
+    const slim = state.slimInfo;
+    const isSlim = Boolean(slim?.isSlim);
+    const procText = slim?.stats?.ok ? `${slim.stats.processCount} 进程 · ${(slim.stats.memoryMB / 1024).toFixed(1)} GB` : "";
+    const keepOptions = [
+      { id: "store", label: "推送/内购" },
+      { id: "photos", label: "相册" },
+      { id: "web", label: "通用链接" },
+      { id: "icloud", label: "iCloud" },
+      { id: "health", label: "健康" },
+    ];
     popHtml += `<div class="popover-card left">
       <div class="popover-head"><strong>已开启 ${booted.length} 台模拟器</strong><div style="display:flex;gap:5px;">${booted.length > 1 ? `<button id="btn-shutdown-others" class="danger-btn">关闭其他 (${booted.length - 1})</button>` : ""}<button id="btn-close-devices-pop" class="icon-btn" style="height:22px;min-width:22px;">×</button></div></div>
-      ${booted.length ? booted.map((d) => `<div class="item-row"><div style="min-width:0;flex:1;"><div style="font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">● ${escapeHtml(d.name)} ${d.udid === activeUDID ? '<span style="color:#4ade80;font-size:10px;">(当前)</span>' : ""}</div><div style="font-size:10.5px;color:var(--text-tertiary);">${escapeHtml(d.osVersion)}</div></div><div style="display:flex;gap:4px;">${d.udid !== activeUDID ? `<button class="pill-btn" data-dev-switch="${d.udid}">切换</button>` : ""}<button class="pill-btn" data-dev-shutdown="${d.udid}">关闭</button><button class="danger-btn" data-dev-delete="${d.udid}">${state.confirmDeleteUdid === d.udid ? "确认?" : "删除"}</button></div></div>`).join("") : `<div style="color:var(--text-tertiary);font-size:11px;">当前无运行中的模拟器</div>`}
+      ${booted.length ? booted.map((d) => `<div class="item-row"><div style="min-width:0;flex:1;"><div style="font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">● ${escapeHtml(d.name)} ${d.udid === activeUDID ? '<span style="color:#4ade80;font-size:10px;">(当前)</span>' : ""}</div><div style="font-size:10.5px;color:var(--text-tertiary);">${escapeHtml(d.osVersion)}${d.udid === activeUDID && procText ? ` · ${procText}` : ""}</div></div><div style="display:flex;gap:4px;">${d.udid !== activeUDID ? `<button class="pill-btn" data-dev-switch="${d.udid}">切换</button>` : ""}<button class="pill-btn" data-dev-shutdown="${d.udid}">关闭</button><button class="danger-btn" data-dev-delete="${d.udid}">${state.confirmDeleteUdid === d.udid ? "确认?" : "删除"}</button></div></div>`).join("") : `<div style="color:var(--text-tertiary);font-size:11px;">当前无运行中的模拟器</div>`}
+      <div class="review-card" style="gap:6px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong style="font-size:11.5px;">⚡ 模拟器极速瘦身</strong>
+          <span class="review-tag ${isSlim ? "resolved" : "open"}">${isSlim ? `已瘦身 (禁 ${slim.disabledCount} 项)` : "原厂模式"}</span>
+        </div>
+        <div style="font-size:10.5px;color:var(--text-secondary);">禁用 Siri/小组件/Spotlight/遥测等无关后台服务，大幅降低内存与进程数（可随时一键还原）。</div>
+        <div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center;">
+          <span style="font-size:10px;color:var(--text-tertiary);">保留：</span>
+          ${keepOptions.map((o) => `<button class="pill-btn ${state.slimKeepCats.includes(o.id) ? "active" : ""}" style="height:21px;padding:0 6px;font-size:10px;" data-slim-keep="${o.id}">${o.label}</button>`).join("")}
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button id="btn-slim-on" class="icon-btn primary" style="flex:1;height:25px;" ${state.slimBusy || !booted.length ? "disabled" : ""}>${state.slimBusy ? "处理中..." : isSlim ? "重新应用瘦身" : "一键极速瘦身"}</button>
+          ${isSlim ? `<button id="btn-slim-off" class="pill-btn" style="height:25px;" ${state.slimBusy ? "disabled" : ""}>恢复原厂</button>` : ""}
+        </div>
+      </div>
       <div style="display:flex;gap:6px;padding-top:4px;border-top:1px solid var(--border-secondary);"><button id="btn-soft-refresh" class="pill-btn" style="flex:1;">刷新画面流</button><button id="btn-hard-reboot" class="danger-btn" style="flex:1;">强制重启假死设备</button></div>
       ${shutdown.slice(0, 10).map((d) => `<div class="item-row" style="opacity:0.82;"><div style="min-width:0;flex:1;"><div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">○ ${escapeHtml(d.name)}</div><div style="font-size:10px;color:var(--text-tertiary);">${escapeHtml(d.osVersion)} · 已关机</div></div><div style="display:flex;gap:4px;"><button class="pill-btn" data-dev-boot="${d.udid}">启动</button><button class="danger-btn" data-dev-delete="${d.udid}">${state.confirmDeleteUdid === d.udid ? "确认?" : "删除"}</button></div></div>`).join("")}
     </div>`;
@@ -987,6 +1016,41 @@ function bindSlotEvents() {
     const res = await callTool("app_shutdown_others");
     if (res?.structuredContent) { applySnapshot(res.structuredContent); showToast(`已关闭 ${res.structuredContent.closedCount || 0} 台其他模拟器`); }
   });
+
+  // 一键极速瘦身 / 恢复原厂
+  const runSlim = async (enable) => {
+    state.slimBusy = true;
+    updateSlots();
+    showToast(enable ? "正在瘦身并重启模拟器，请稍候..." : "正在恢复原厂后台服务并重启...");
+    try {
+      const res = await callTool("app_slim_device", { enable, exceptCategories: state.slimKeepCats });
+      if (res?.structuredContent) {
+        applySnapshot(res.structuredContent);
+        const sr = res.structuredContent.slimResult;
+        const b = sr?.beforeStats;
+        const a = sr?.afterStats;
+        if (b?.ok && a?.ok) {
+          showToast(`${enable ? "瘦身完成" : "已恢复原厂"}：${b.processCount} → ${a.processCount} 进程`);
+        } else {
+          showToast(enable ? "极速瘦身已生效" : "已恢复原厂模式");
+        }
+      }
+    } catch (e) {
+      showToast(`操作失败: ${e?.message || e}`);
+    } finally {
+      state.slimBusy = false;
+      updateSlots();
+    }
+  };
+  on("btn-slim-on", () => runSlim(true));
+  on("btn-slim-off", () => runSlim(false));
+  document.querySelectorAll("[data-slim-keep]").forEach((b) => (b.onclick = () => {
+    const id = b.dataset.slimKeep;
+    state.slimKeepCats = state.slimKeepCats.includes(id)
+      ? state.slimKeepCats.filter((x) => x !== id)
+      : [...state.slimKeepCats, id];
+    updateSlots();
+  }));
 
   on("btn-reviews", async () => {
     state.reviewsPopoverOpen = !state.reviewsPopoverOpen;

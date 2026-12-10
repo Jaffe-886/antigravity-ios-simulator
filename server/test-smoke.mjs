@@ -7,9 +7,32 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { SimulatorManager } from "./sim-manager.mjs";
+import { computeDesiredDisabled, getSlimStatus, readDisabledStore, writeDisabledStore } from "./sim-slim.mjs";
 
 const PLUGIN_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), "ios-sim-test-"));
+
+console.log("0. 测试模拟器极速瘦身 (disabled.plist 原子写入、系统键保留与安全白名单)...");
+{
+  const fakeUdid = "11111111-2222-3333-4444-555555555555";
+  const fakeRoot = path.join(tmpData, "launchd-root");
+  // 先模拟系统已写入非托管项
+  writeDisabledStore(fakeUdid, ["com.example.system-owned"], [], fakeRoot);
+  // 瘦身但保留 store（推送/内购）
+  const desired = [...computeDesiredDisabled(["store"])];
+  writeDisabledStore(fakeUdid, desired, [], fakeRoot);
+  const afterSlim = readDisabledStore(fakeUdid, fakeRoot);
+  assert.equal(afterSlim["com.example.system-owned"], true, "非托管系统条目必须原样保留");
+  assert.equal(afterSlim["com.apple.PosterBoard"], true, "小组件服务应被禁用");
+  assert.equal(afterSlim["com.apple.apsd"], undefined, "exceptCategories=['store'] 时推送服务不应被禁用");
+  assert.notEqual(afterSlim["com.apple.assistantd"], true, "assistantd 必须受保护不得禁用");
+  assert.notEqual(afterSlim["com.apple.sharingd"], true, "sharingd 必须受保护不得禁用");
+  assert.equal(getSlimStatus(fakeUdid, fakeRoot).isSlim, true);
+  // 恢复原厂
+  writeDisabledStore(fakeUdid, [], desired, fakeRoot);
+  assert.equal(getSlimStatus(fakeUdid, fakeRoot).isSlim, false);
+  console.log("   PASS: 极速瘦身 plist 原子读写、保留分类与安全白名单全部通过");
+}
 
 console.log("1. 测试安全输入校验、评审单持久化与磁盘自动回收...");
 {
