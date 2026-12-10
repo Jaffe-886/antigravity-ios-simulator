@@ -434,17 +434,24 @@ export class SimulatorManager {
     return list;
   }
 
-  // 获取当前目标 UDID（若未指定则取当前流或第一个已启动设备）
+  // 获取当前目标 UDID（若原绑定设备已关机，自动平滑切换到当前运行中的模拟器）
   async resolveTargetUDID(udid) {
     if (udid && UDID_RE.test(udid)) return udid;
-    if (this.targetUDID && UDID_RE.test(this.targetUDID)) return this.targetUDID;
-    if (this.streamMeta.deviceUDID && UDID_RE.test(this.streamMeta.deviceUDID)) {
+    const devices = await this.listDevices();
+    const booted = devices.filter((d) => d.state === "Booted");
+    if (!booted.length) {
+      throw new Error("当前没有已启动的 iOS 模拟器，请先启动一个设备。");
+    }
+    if (this.targetUDID && booted.some((d) => d.udid === this.targetUDID)) {
+      return this.targetUDID;
+    }
+    if (this.streamMeta.deviceUDID && booted.some((d) => d.udid === this.streamMeta.deviceUDID)) {
       return this.streamMeta.deviceUDID;
     }
-    const devices = await this.listDevices();
-    const booted = devices.find((d) => d.state === "Booted");
-    if (booted) return booted.udid;
-    throw new Error("当前没有已启动的 iOS 模拟器，请先启动一个设备。");
+    // 原绑定设备已关机或不存在，自动切换到当前活跃的已启动设备并同步给原生助手
+    const next = booted[0].udid;
+    await this.selectDevice(next);
+    return next;
   }
 
   // 启动指定模拟器，不传则智能选择一台启动
@@ -1352,18 +1359,50 @@ export class SimulatorManager {
     return { ok: true, appPath, udid: target };
   }
 
-  // 高清截图（同时保存到磁盘以便作为 MCP resource_link 供模型查看）
+  // 高清截图（兼容双屏/折叠屏等无 'default' display port 的设备，自动降级 --display=internal 或 IOSurface 实时帧）
   async takeScreenshot(udid, { format = "png" } = {}) {
     const target = await this.resolveTargetUDID(udid);
     const id = `shot-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
-    const ext = format === "jpeg" ? "jpg" : "png";
-    const filePath = path.join(this.screenshotDir, `${id}.${ext}`);
+    let ext = format === "jpeg" ? "jpg" : "png";
+    let filePath = path.join(this.screenshotDir, `${id}.${ext}`);
+    let mimeType = format === "jpeg" ? "image/jpeg" : "image/png";
 
-    await this._simctl(["io", target, "screenshot", `--type=${format}`, filePath], {
-      timeout: 15_000,
-    });
+    try {
+      await this._simctl(["io", target, "screenshot", `--type=${format}`, filePath], {
+        timeout: 15_000,
+      });
+    } catch (err) {
+      const msg = String(err?.stderr || err?.message || "");
+      // 兼容双屏/折叠屏设备（如 iPhone Duo）无 'default' display port 的情况
+      if (msg.includes("display port") || msg.includes("Invalid argument")) {
+        let recovered = false;
+        for (const disp of ["internal", "external"]) {
+          try {
+            await this._simctl(["io", target, "screenshot", `--display=${disp}`, `--type=${format}`, filePath], {
+              timeout: 15_000,
+            });
+            recovered = true;
+            break;
+          } catch {}
+        }
+        if (!recovered) {
+          // 终极兜底：直接使用 CoreSimulator IOSurface 实时流帧（支持任意多屏设备）
+          await this.ensureStreaming().catch(() => {});
+          if (!this.latestFrame) {
+            await new Promise((r) => setTimeout(r, 900));
+          }
+          if (!this.latestFrame) throw err;
+          ext = "jpg";
+          mimeType = "image/jpeg";
+          filePath = path.join(this.screenshotDir, `${id}.jpg`);
+          fs.writeFileSync(filePath, this.latestFrame);
+        }
+      } else {
+        throw err;
+      }
+    }
+
     const bytes = fs.readFileSync(filePath);
-    const mimeType = format === "jpeg" ? "image/jpeg" : "image/png";
     const meta = {
       id,
       path: filePath,
