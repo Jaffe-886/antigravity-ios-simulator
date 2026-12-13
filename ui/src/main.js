@@ -765,10 +765,15 @@ function updateSlots() {
 
 function bindPersistentCanvasEvents() {
   let pointerDown = false;
-  let wheelLock = false;
   let dragStart = null;
   let draftEl = null;
   let liveStrokeEl = null;
+  // 滚轮连续跟手滚动状态（支持触控板微步累加 + 鼠标单格刻度 + 横竖双向 + 边缘自动续滑）
+  let wheelActive = false;
+  let wheelCurX = 0.5;
+  let wheelCurY = 0.5;
+  let wheelEndTimer = null;
+  let wheelLastMoveTs = 0;
 
   const getNormPt = (cx, cy) => {
     const r = canvasEl.getBoundingClientRect();
@@ -943,16 +948,78 @@ function bindPersistentCanvasEvents() {
   canvasEl.onpointerup = finishPointer;
   canvasEl.onpointercancel = finishPointer;
 
-  canvasEl.onwheel = (e) => {
-    if (state.annotateMode && state.drawTool !== "interact") return;
-    e.preventDefault();
-    if (wheelLock) return;
-    wheelLock = true;
-    const pt = getNormPt(e.clientX, e.clientY);
-    const dy = Math.max(-0.28, Math.min(0.28, -e.deltaY * 0.0014));
-    sendInput({ type: "swipe", x1: pt.x, y1: pt.y, x2: pt.x, y2: Math.min(0.95, Math.max(0.05, pt.y + dy)), duration: 160, steps: 10 });
-    setTimeout(() => (wheelLock = false), 190);
-  };
+  // 滚轮映射为连续跟手触摸滑动：累加微步不丢帧、兼容触控板与刻度鼠标、支持横竖双向及边缘自动续滑
+  canvasEl.addEventListener(
+    "wheel",
+    (e) => {
+      if (state.annotateMode && state.drawTool !== "interact") return;
+      e.preventDefault();
+
+      // 统一标准化像素增量（兼容 DOM_DELTA_LINE / DOM_DELTA_PAGE）
+      const unitScale = e.deltaMode === 1 ? 28 : e.deltaMode === 2 ? 240 : 1;
+      const rawDx = (e.deltaX || 0) * unitScale;
+      const rawDy = (e.deltaY || 0) * unitScale;
+      if (Math.abs(rawDx) < 0.2 && Math.abs(rawDy) < 0.2) return;
+
+      const rect = canvasEl.getBoundingClientRect();
+      const dispW = Math.max(200, rect.width || 360);
+      const dispH = Math.max(360, rect.height || 780);
+
+      // 方向与 iOS 触摸一致：滚轮向下 (deltaY > 0) = 手指向上拖 (y 减小)
+      let stepX = -(rawDx / dispW) * 1.15;
+      let stepY = -(rawDy / dispH) * 1.15;
+
+      // 起点钳制在屏幕安全区，避免靠近顶部状态栏/底部 Home 条误触发系统手势
+      const pt = getNormPt(e.clientX, e.clientY);
+      const safeX = Math.min(0.84, Math.max(0.16, pt.x));
+      const safeY = Math.min(0.80, Math.max(0.20, pt.y));
+
+      if (!wheelActive) {
+        wheelActive = true;
+        wheelCurX = safeX;
+        wheelCurY = safeY;
+        sendInput({ type: "touch", phase: "down", x: wheelCurX, y: wheelCurY });
+        // 首次触发若位移太小（如刻度鼠标单格），补足最小启动位移跨越 iOS 拖拽阈值
+        if (Math.abs(stepY) >= Math.abs(stepX) && Math.abs(stepY) > 0 && Math.abs(stepY) < 0.045) {
+          stepY = Math.sign(stepY) * 0.045;
+        }
+        if (Math.abs(stepX) > Math.abs(stepY) && Math.abs(stepX) > 0 && Math.abs(stepX) < 0.05) {
+          stepX = Math.sign(stepX) * 0.05;
+        }
+      }
+
+      let nextX = wheelCurX + stepX;
+      let nextY = wheelCurY + stepY;
+
+      // 滑到边界时优雅抬手并在中段重新落指续滑，实现无限长列表连续滚动
+      if (nextY < 0.08 || nextY > 0.92 || nextX < 0.06 || nextX > 0.94) {
+        sendInput({ type: "touch", phase: "up", x: wheelCurX, y: wheelCurY });
+        wheelCurX = safeX;
+        wheelCurY = safeY;
+        sendInput({ type: "touch", phase: "down", x: wheelCurX, y: wheelCurY });
+        nextX = Math.min(0.92, Math.max(0.08, wheelCurX + stepX));
+        nextY = Math.min(0.90, Math.max(0.10, wheelCurY + stepY));
+      }
+
+      wheelCurX = nextX;
+      wheelCurY = nextY;
+
+      const now = performance.now();
+      if (now - wheelLastMoveTs >= 14) {
+        wheelLastMoveTs = now;
+        sendInput({ type: "touch", phase: "move", x: wheelCurX, y: wheelCurY });
+      }
+
+      clearTimeout(wheelEndTimer);
+      wheelEndTimer = setTimeout(() => {
+        if (!wheelActive) return;
+        sendInput({ type: "touch", phase: "move", x: wheelCurX, y: wheelCurY });
+        sendInput({ type: "touch", phase: "up", x: wheelCurX, y: wheelCurY });
+        wheelActive = false;
+      }, 115);
+    },
+    { passive: false }
+  );
 
   screenWrapEl.onkeydown = (e) => {
     if (state.annotateMode && state.drawTool !== "interact") return;
