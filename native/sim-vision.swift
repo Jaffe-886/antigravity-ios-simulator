@@ -105,10 +105,26 @@ func runOCR(image: CGImage) -> [OcrItem] {
     return performTextRequest(ocrImg, accurate: useAccurate)
 }
 
+// 计算两个归一化矩形框的 IoU（交并比），用于剔除同一按钮的内外双层重复框
+func boxIoU(_ ax: Double, _ ay: Double, _ aw: Double, _ ah: Double,
+            _ bx: Double, _ by: Double, _ bw: Double, _ bh: Double) -> Double {
+    let ix1 = max(ax, bx)
+    let iy1 = max(ay, by)
+    let ix2 = min(ax + aw, bx + bw)
+    let iy2 = min(ay + ah, by + bh)
+    let iw = max(0.0, ix2 - ix1)
+    let ih = max(0.0, iy2 - iy1)
+    let inter = iw * ih
+    if inter <= 0 { return 0.0 }
+    let unionArea = aw * ah + bw * bh - inter
+    return unionArea > 0 ? inter / unionArea : 0.0
+}
+
 // 结合矩形控件检测（卡片/按钮/输入框）与文字框，用于 DevTools 风格悬停元素审查
 func detectUIElements(image: CGImage) -> [OcrItem] {
     let ocrImg = resizeForOCR(image, maxWidth: 720)
-    var results = runOCR(image: ocrImg)
+    usedOcrMode = useAccurate ? "accurate" : "fast"
+    var results = performTextRequest(ocrImg, accurate: useAccurate)
 
     let rectReq = VNDetectRectanglesRequest()
     rectReq.maximumObservations = 40
@@ -121,6 +137,7 @@ func detectUIElements(image: CGImage) -> [OcrItem] {
     let handler = VNImageRequestHandler(cgImage: ocrImg, options: [:])
     try? handler.perform([rectReq])
 
+    var acceptedRects: [(x: Double, y: Double, w: Double, h: Double)] = []
     var rectIdx = 1
     if let obs = rectReq.results {
         for r in obs {
@@ -130,8 +147,12 @@ func detectUIElements(image: CGImage) -> [OcrItem] {
             let bw = Double(bb.size.width)
             let bh = Double(bb.size.height)
             // 过滤掉几乎占满全屏的背景容器
-            if bw > 0.96 && bh > 0.92 { continue }
-            // 判断内部是否包含已识别文字，用于给容器命名
+            if bw > 0.95 && bh > 0.90 { continue }
+            // IoU 非极大值去重：剔除内外边框高度重合的冗余框
+            if acceptedRects.contains(where: { boxIoU(bx, by, bw, bh, $0.x, $0.y, $0.w, $0.h) > 0.78 }) {
+                continue
+            }
+            acceptedRects.append((bx, by, bw, bh))
             let innerTexts = results
                 .filter { $0.x >= bx && $0.x <= bx + bw && $0.y >= by && $0.y <= by + bh }
                 .map { $0.text }

@@ -9,7 +9,7 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import { SEMANTIC_COLORS, LOCATION_PRESETS, KEY_CODE_TO_HID, ICONS, escapeHtml } from "./icons.js";
 import { createRecorderController, formatRecTime } from "./recording.js";
-import { renderAnnotatedDataUrl, renderInkSvgMarkup, buildPagesMarkdown } from "./annotate.js";
+import { renderAnnotatedDataUrl, renderAnnotatedThumbnailDataUrl, renderInkSvgMarkup, buildPagesMarkdown } from "./annotate.js";
 
 const app = new App({ name: "iOS Simulator", version: "2.0.0" }, {});
 
@@ -42,8 +42,11 @@ const state = {
   pendingAnn: null, // { id, editingId?, index, x, y, w, h, color, tag, comment }
   inspectMode: false,
   inspectLoading: false,
+  inspectShowAll: false,
   uiElements: [],
   hoveredElement: null,
+  previewImageUrl: "",
+  previewTitle: "",
   toolboxOpen: false,
   deeplinkDraft: "",
   textDraft: "",
@@ -412,7 +415,9 @@ function archiveCurrentPageIfNeeded() {
   state.archivedPages.push({
     pageIndex: state.archivedPages.length + 1,
     imageDataUrl: renderAnnotatedDataUrl(canvasEl, state.annotations, state.strokes),
+    thumbDataUrl: renderAnnotatedThumbnailDataUrl(canvasEl, state.annotations, state.strokes),
     items: [...state.annotations],
+    strokes: [...state.strokes],
     strokeCount: state.strokes.length,
     deviceName: state.streamMeta.deviceName || "iOS Simulator",
     appearance: state.appearance,
@@ -500,6 +505,7 @@ async function saveCurrentToReviewList() {
     const res = await callTool("app_review_manage", {
       action: "add",
       imageDataUrl: renderAnnotatedDataUrl(canvasEl, state.annotations, state.strokes),
+      thumbDataUrl: renderAnnotatedThumbnailDataUrl(canvasEl, state.annotations, state.strokes),
       items: state.annotations,
       strokeCount: state.strokes.length,
       deviceName: state.streamMeta.deviceName || "iOS Simulator",
@@ -612,6 +618,7 @@ function mountPersistentShell() {
       <div id="slot-trays"></div>
       <div id="slot-toolbox"></div>
       <div id="slot-bottombar"></div>
+      <div id="slot-preview"></div>
     </div>
   `;
 
@@ -748,7 +755,12 @@ function updateSlots() {
     const recHtml = state.rec.region && state.rec.mode !== "idle"
       ? `<div class="rec-region-box ${state.rec.mode === "recording" ? "recording" : ""}" style="left:${(state.rec.region.x * 100).toFixed(2)}%;top:${(state.rec.region.y * 100).toFixed(2)}%;width:${(state.rec.region.w * 100).toFixed(2)}%;height:${(state.rec.region.h * 100).toFixed(2)}%;"><div id="rec-timer-label" class="rec-badge"><span class="rec-dot"></span><span>${state.rec.mode === "recording" ? `REC ${formatRecTime(state.rec.elapsedSec)}` : state.rec.mode === "done" ? "录屏完成" : "已选录屏区域"}</span></div></div>`
       : "";
-    document.getElementById("sim-ann-layer").innerHTML = annHtml + recHtml;
+    const inspectAllHtml = state.inspectMode && state.inspectShowAll
+      ? state.uiElements
+          .map((el) => `<div class="inspect-all-box" style="left:${(el.boxX * 100).toFixed(2)}%;top:${(el.boxY * 100).toFixed(2)}%;width:${(el.boxW * 100).toFixed(2)}%;height:${(el.boxH * 100).toFixed(2)}%;"></div>`)
+          .join("")
+      : "";
+    document.getElementById("sim-ann-layer").innerHTML = inspectAllHtml + annHtml + recHtml;
     if (!state.inspectMode) document.getElementById("sim-hover-box").style.display = "none";
     syncScreenOverlays();
   }
@@ -814,10 +826,13 @@ function updateSlots() {
     popHtml += `<div class="popover-card right">
       <div class="popover-head"><strong>跨页面 UI 评审清单 (${openReviews} 待修)</strong><button id="btn-close-reviews-pop" class="icon-btn" style="height:22px;min-width:22px;">×</button></div>
       ${openReviews > 0 ? `<div style="display:flex;gap:6px;">${state.canUpdateContext ? `<button id="btn-rev-attach-open" class="pill-btn" style="flex:1;">附着待修复项</button>` : ""}${state.canMessage ? `<button id="btn-rev-send-open" class="icon-btn primary" style="flex:1;height:25px;">打包发给 AI (${openReviews})</button>` : ""}</div>` : ""}
-      ${state.reviews.length ? state.reviews.map((r) => {
+      ${state.reviews.length ? state.reviews.map((r, idx) => {
         const res = r.status === "resolved";
         const sum = (r.items || []).map((it) => `#${it.index} ${it.comment}`).join("；") || `${r.strokeCount || 0} 处手绘指引`;
-        return `<div class="review-card ${res ? "resolved" : ""}"><div style="display:flex;justify-content:space-between;gap:6px;"><strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(r.title)}</strong><span class="review-tag ${res ? "resolved" : "open"}">${res ? "已修复" : "待修复"}</span></div><div style="font-size:11px;color:var(--text-secondary);">${escapeHtml(sum)}</div><div style="display:flex;justify-content:space-between;align-items:center;"><span style="font-size:10px;color:var(--text-tertiary);">${escapeHtml(r.deviceName || "")}</span><div style="display:flex;gap:4px;"><button class="pill-btn" style="height:21px;font-size:10px;" data-rev-toggle="${r.id}">${res ? "重开" : "标为已修"}</button><button class="danger-btn" style="height:21px;font-size:10px;" data-rev-del="${r.id}">删除</button></div></div></div>`;
+        const thumbHtml = r.thumbDataUrl
+          ? `<img class="review-thumb" src="${r.thumbDataUrl}" data-rev-preview="${idx}" title="点击放大查看标注缩略图" alt="预览" />`
+          : "";
+        return `<div class="review-card ${res ? "resolved" : ""}"><div class="review-card-body">${thumbHtml}<div style="min-width:0;flex:1;display:flex;flex-direction:column;gap:4px;"><div style="display:flex;justify-content:space-between;gap:6px;"><strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(r.title)}</strong><span class="review-tag ${res ? "resolved" : "open"}">${res ? "已修复" : "待修复"}</span></div><div style="font-size:11px;color:var(--text-secondary);">${escapeHtml(sum)}</div><div style="display:flex;justify-content:space-between;align-items:center;"><span style="font-size:10px;color:var(--text-tertiary);">${escapeHtml(r.deviceName || "")}</span><div style="display:flex;gap:4px;"><button class="pill-btn" style="height:21px;font-size:10px;" data-rev-toggle="${r.id}">${res ? "重开" : "标为已修"}</button><button class="danger-btn" style="height:21px;font-size:10px;" data-rev-del="${r.id}">删除</button></div></div></div></div></div>`;
       }).join("") : `<div style="color:var(--text-tertiary);font-size:11px;padding:12px 0;text-align:center;">暂无评审记录</div>`}
       ${state.reviews.some((r) => r.status === "resolved") ? `<button id="btn-rev-clear-resolved" class="icon-btn" style="font-size:11px;align-self:flex-end;">清理已修复项</button>` : ""}
     </div>`;
@@ -827,7 +842,7 @@ function updateSlots() {
   // 6. 托盘（审查条 / 录屏条 / 跨页标注汇总条）
   let trays = "";
   if (state.inspectMode) {
-    trays += `<div class="tray-bar inspect"><span id="inspect-status-text" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${state.inspectLoading ? "正在扫描当前界面 UI 元素..." : `元素审查已开启（识别 ${state.uiElements.length} 个控件）· 悬停高亮，单击标注`}</span><div style="display:flex;gap:6px;"><button id="btn-inspect-rescan" class="pill-btn" ${state.inspectLoading ? "disabled" : ""}>重新扫描</button><button id="btn-inspect-exit" class="icon-btn">退出</button></div></div>`;
+    trays += `<div class="tray-bar inspect"><span id="inspect-status-text" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${state.inspectLoading ? "正在扫描当前界面 UI 元素..." : `元素审查已开启（识别 ${state.uiElements.length} 个控件）· 悬停高亮，单击标注`}</span><div style="display:flex;gap:6px;"><button id="btn-inspect-all" class="pill-btn ${state.inspectShowAll ? "active" : ""}" ${state.inspectLoading ? "disabled" : ""}>全部轮廓</button><button id="btn-inspect-rescan" class="pill-btn" ${state.inspectLoading ? "disabled" : ""}>重新扫描</button><button id="btn-inspect-exit" class="icon-btn">退出</button></div></div>`;
   }
   if (state.rec.mode !== "idle") {
     const m = state.rec.mode;
@@ -838,7 +853,7 @@ function updateSlots() {
   }
   if (state.annotations.length || state.strokes.length || state.archivedPages.length) {
     const chips = [
-      ...state.archivedPages.map((p) => `<div class="ann-chip" style="border-color:rgba(56,189,248,0.45)"><span style="color:#0ea5e9;font-weight:700">第${p.pageIndex}页</span><span class="ann-chip-text">${(p.items || []).length}标${p.strokeCount ? `/${p.strokeCount}笔` : ""}</span><button class="ann-chip-del" data-del-page="${p.pageIndex}">×</button></div>`),
+      ...state.archivedPages.map((p) => `<div class="ann-chip clickable" data-preview-page="${p.pageIndex}" style="border-color:rgba(56,189,248,0.45)" title="点击预览第 ${p.pageIndex} 页标注截图"><span style="color:#0ea5e9;font-weight:700">第${p.pageIndex}页</span><span class="ann-chip-text">${(p.items || []).length}标${p.strokeCount ? `/${p.strokeCount}笔` : ""}</span><button class="ann-chip-del" data-del-page="${p.pageIndex}">×</button></div>`),
       ...(state.strokes.length ? [`<div class="ann-chip" style="border-color:var(--danger-border)"><span style="color:var(--danger-text);font-weight:700">涂鸦</span><span class="ann-chip-text">${state.strokes.length}笔</span></div>`] : []),
       ...state.annotations.map((a) => `<div class="ann-chip clickable" data-edit-ann="${a.id}" style="border-color:${a.color}66" title="点击编辑：${escapeHtml(a.comment)}"><span style="color:${a.color};font-weight:700">#${a.index}</span><span class="ann-chip-text">${escapeHtml(a.comment)}</span><button class="ann-chip-del" data-del-ann="${a.id}">×</button></div>`),
     ].join("");
@@ -853,8 +868,8 @@ function updateSlots() {
         <div class="popover-head"><strong>开发者工具箱</strong><button id="btn-close-toolbox" class="icon-btn" style="height:22px;min-width:22px;">×</button></div>
         <div class="toolbox-title">Deep Link / URL 跳转</div>
         <div class="toolbox-row"><input id="input-deeplink" class="text-input" value="${escapeHtml(state.deeplinkDraft)}" placeholder="输入 myapp://... 或 https://..." /><button id="btn-open-url" class="pill-btn">打开</button></div>
-        <div class="toolbox-title"><span>文本输入 / 剪贴板同步</span><span style="font-size:10px;font-weight:400;color:var(--text-tertiary);">支持直接在画面按 Cmd+V 粘贴</span></div>
-        <div class="toolbox-row"><input id="input-text" class="text-input" value="${escapeHtml(state.textDraft)}" placeholder="输入中英文文本并键入到模拟器..." /><button id="btn-type-text" class="pill-btn">键入</button><button id="btn-pbcopy" class="pill-btn">复制进设备</button></div>
+        <div class="toolbox-title"><span>文本输入 / 双向剪贴板</span><span style="font-size:10px;font-weight:400;color:var(--text-tertiary);">画面支持 Cmd+C / Cmd+V</span></div>
+        <div class="toolbox-row"><input id="input-text" class="text-input" value="${escapeHtml(state.textDraft)}" placeholder="输入中英文文本并键入到模拟器..." /><button id="btn-type-text" class="pill-btn">键入</button><button id="btn-pbcopy" class="pill-btn" title="写入模拟器剪贴板">写入</button><button id="btn-pbpaste" class="pill-btn" title="读取模拟器剪贴板到 Mac">读出</button></div>
         <div class="toolbox-title">快捷设置与流画质</div>
         <div class="toolbox-row"><button id="btn-statusbar" class="pill-btn ${state.statusBarDemo ? "active" : ""}">9:41 完美状态栏</button><button class="pill-btn ${state.streamPreset === "smooth" ? "active" : ""}" data-stream-preset="smooth">流畅 30fps</button><button class="pill-btn ${state.streamPreset === "balanced" ? "active" : ""}" data-stream-preset="balanced">均衡 45fps</button><button class="pill-btn ${state.streamPreset === "hd" ? "active" : ""}" data-stream-preset="hd">超清 60fps</button></div>
         <div class="toolbox-title"><span>模拟 GPS 定位</span><button id="btn-clear-loc" class="icon-btn" style="height:20px;font-size:11px;">重置</button></div>
@@ -864,17 +879,25 @@ function updateSlots() {
       </div>`
     : "";
 
-  // 8. 底部控制 Dock
+  // 8. 底部控制 Dock（含高频边缘返回与软键盘切换）
   document.getElementById("slot-bottombar").innerHTML = `
     <div class="bottombar">
+      <button id="btn-nav-back" class="icon-btn" title="iOS 左边缘侧滑返回上一页">← 返回</button>
       <button class="icon-btn" data-hw="home" title="返回主屏幕 (Home)">${ICONS.home}<span>主屏</span></button>
+      <button id="btn-toggle-kb" class="icon-btn" title="弹出或收起 iOS 虚拟软键盘 (Cmd+K)">键盘</button>
       <button class="icon-btn" data-hw="lock" title="锁定/唤醒屏幕">锁屏</button>
-      <button class="icon-btn" data-hw="side" title="侧边电源键">侧边键</button>
-      <button class="icon-btn" data-hw="siri" title="唤起 Siri">Siri</button>
-      <button class="icon-btn" data-hw="shake" title="触发设备摇一摇手势 (RN 调试菜单)">摇一摇</button>
+      <button class="icon-btn" data-hw="shake" title="触发设备摇一摇手势 (RN / Expo 调试菜单)">摇一摇</button>
       <button id="btn-pause" class="icon-btn ${state.paused ? "active" : ""}" title="暂停或恢复实时视频流">${state.paused ? "继续画面" : "冻结帧"}</button>
     </div>
   `;
+
+  // 9. 标注图 / 评审图放大预览遮罩
+  document.getElementById("slot-preview").innerHTML = state.previewImageUrl
+    ? `<div id="sim-preview-backdrop" class="preview-backdrop">
+        <div style="font-size:11.5px;color:#e2e8f0;font-weight:600;">${escapeHtml(state.previewTitle || "标注截图预览")} · 点击任意处或按 Esc 关闭</div>
+        <img src="${state.previewImageUrl}" alt="预览大图" />
+      </div>`
+    : "";
 
   bindSlotEvents();
 
@@ -1235,6 +1258,18 @@ function bindPersistentCanvasEvents() {
     if (e.altKey) mods.push(226);
     if (e.metaKey) mods.push(227);
     sendInput({ type: "key-tap", usage, modifiers: mods });
+
+    // Cmd+C / Ctrl+C：向模拟器发出复制指令后自动回读到 Mac 剪贴板，形成双向同步闭环
+    if ((e.metaKey || e.ctrlKey) && e.code === "KeyC") {
+      setTimeout(async () => {
+        const res = await runDeviceAction("pbpaste");
+        if (res?.ok && res.text) {
+          state.textDraft = res.text;
+          await navigator.clipboard?.writeText(res.text).catch(() => {});
+          showToast("已将模拟器复制内容同步到 Mac 剪贴板");
+        }
+      }, 150);
+    }
   };
 }
 
@@ -1389,6 +1424,7 @@ function bindSlotEvents() {
     state.paused = true;
     await scanElements();
   });
+  on("btn-inspect-all", () => { state.inspectShowAll = !state.inspectShowAll; updateSlots(); });
   on("btn-inspect-rescan", async () => { state.paused = false; await new Promise((r) => setTimeout(r, 120)); state.paused = true; await scanElements(); });
   on("btn-inspect-exit", () => { state.inspectMode = false; state.paused = false; updateSlots(); });
 
@@ -1550,6 +1586,26 @@ function bindSlotEvents() {
     const val = txtInput?.value || state.textDraft;
     if (val) { await runDeviceAction("pbcopy", { text: val }); showToast("已写入设备剪贴板"); }
   });
+  on("btn-pbpaste", async () => {
+    const res = await runDeviceAction("pbpaste");
+    if (res?.ok && res.text) {
+      state.textDraft = res.text;
+      if (txtInput) txtInput.value = res.text;
+      await navigator.clipboard?.writeText(res.text).catch(() => {});
+      showToast("已读出设备剪贴板并复制到 Mac");
+    } else {
+      showToast("模拟器剪贴板当前为空");
+    }
+  });
+  on("btn-nav-back", () => {
+    sendInput({ type: "swipe", x1: 0.025, y1: 0.52, x2: 0.82, y2: 0.52, duration: 230, steps: 16 });
+  });
+  on("btn-toggle-kb", () => {
+    // HID KeyK = 14, Left GUI (Command) = 227 -> 切换模拟器虚拟软键盘显隐
+    sendInput({ type: "key-tap", usage: 14, modifiers: [227] });
+    showToast("已切换 iOS 虚拟软键盘显隐 (Cmd+K)");
+  });
+  on("sim-preview-backdrop", () => { state.previewImageUrl = ""; state.previewTitle = ""; updateSlots(); });
   on("btn-statusbar", async () => {
     const next = !state.statusBarDemo;
     if ((await runDeviceAction("status_bar", { enabled: next }))?.ok) { state.statusBarDemo = next; showToast(next ? "已开启 9:41 状态栏" : "已恢复默认状态栏"); updateSlots(); }
@@ -1562,7 +1618,33 @@ function bindSlotEvents() {
   document.querySelectorAll("[data-color-idx]").forEach((b) => (b.onclick = () => { state.activeColorIdx = Number(b.dataset.colorIdx); updateSlots(); }));
   document.querySelectorAll("[data-hw]").forEach((b) => (b.onclick = () => b.dataset.hw === "shake" ? runDeviceAction("shake").then(() => showToast("已触发摇一摇")) : sendInput({ type: "button-tap", name: b.dataset.hw })));
   document.querySelectorAll("[data-del-ann]").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); deleteAnnById(b.dataset.delAnn); }));
-  document.querySelectorAll("[data-del-page]").forEach((b) => (b.onclick = () => { state.archivedPages = state.archivedPages.filter((p) => p.pageIndex !== Number(b.dataset.delPage)).map((p, i) => ({ ...p, pageIndex: i + 1 })); updateSlots(); }));
+  document.querySelectorAll("[data-del-page]").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); state.archivedPages = state.archivedPages.filter((p) => p.pageIndex !== Number(b.dataset.delPage)).map((p, i) => ({ ...p, pageIndex: i + 1 })); updateSlots(); }));
+  document.querySelectorAll("[data-preview-page]").forEach((el) => (el.onclick = (e) => {
+    if (e.target?.closest?.("[data-del-page]")) return;
+    const p = state.archivedPages.find((x) => x.pageIndex === Number(el.dataset.previewPage));
+    if (p?.imageDataUrl) {
+      state.previewImageUrl = p.imageDataUrl;
+      state.previewTitle = `已归档 · 第 ${p.pageIndex} 页 (${(p.items || []).length} 处标注)`;
+      updateSlots();
+    }
+  }));
+  document.querySelectorAll("[data-rev-preview]").forEach((el) => (el.onclick = async (e) => {
+    e.stopPropagation();
+    const rev = state.reviews[Number(el.dataset.revPreview)];
+    if (!rev) return;
+    state.previewImageUrl = rev.thumbDataUrl || "";
+    state.previewTitle = rev.title || "评审截图预览";
+    updateSlots();
+    if (rev.imageUri) {
+      const full = await app.readServerResource({ uri: rev.imageUri }).catch(() => null);
+      const blobB64 = full?.contents?.[0]?.blob;
+      const mime = full?.contents?.[0]?.mimeType || "image/png";
+      if (blobB64 && state.previewTitle === (rev.title || "评审截图预览")) {
+        state.previewImageUrl = `data:${mime};base64,${blobB64}`;
+        updateSlots();
+      }
+    }
+  }));
   document.querySelectorAll("[data-dev-switch]").forEach((b) => (b.onclick = () => { state.devicesPopoverOpen = false; switchOrBootDevice(b.dataset.devSwitch, false); }));
   document.querySelectorAll("[data-dev-boot]").forEach((b) => (b.onclick = () => { state.devicesPopoverOpen = false; switchOrBootDevice(b.dataset.devBoot, true); }));
   document.querySelectorAll("[data-dev-shutdown]").forEach((b) => (b.onclick = async () => { const r = await callTool("app_shutdown_device", { udid: b.dataset.devShutdown }); if (r?.structuredContent) applySnapshot(r.structuredContent); }));
@@ -1635,6 +1717,7 @@ window.addEventListener("keydown", (e) => {
   const inInput = tag === "input" || tag === "textarea" || tag === "select";
 
   if (e.key === "Escape") {
+    if (state.previewImageUrl) { e.preventDefault(); state.previewImageUrl = ""; state.previewTitle = ""; updateSlots(); return; }
     if (state.pendingAnn) { e.preventDefault(); state.pendingAnn = null; updateSlots(); return; }
     if (state.devicesPopoverOpen || state.reviewsPopoverOpen) {
       e.preventDefault();

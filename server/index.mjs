@@ -12,7 +12,7 @@ import { z } from "zod";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { SimulatorManager } from "./sim-manager.mjs";
+import { SimulatorManager, resolveSwipePreset } from "./sim-manager.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, "..");
@@ -586,6 +586,7 @@ server.registerTool(
       id: z.string().optional(),
       title: z.string().optional(),
       imageDataUrl: z.string().optional(),
+      thumbDataUrl: z.string().optional(),
       items: z.array(z.record(z.any())).optional(),
       strokeCount: z.number().optional(),
       deviceName: z.string().optional(),
@@ -593,10 +594,10 @@ server.registerTool(
     },
     _meta: APP_ONLY_META,
   },
-  async ({ action, id, title, imageDataUrl, items, strokeCount, deviceName, appearance }) => {
+  async ({ action, id, title, imageDataUrl, thumbDataUrl, items, strokeCount, deviceName, appearance }) => {
     let added = null;
     if (action === "add") {
-      added = sim.addReview({ title, imageDataUrl, items, strokeCount, deviceName, appearance });
+      added = sim.addReview({ title, imageDataUrl, thumbDataUrl, items, strokeCount, deviceName, appearance });
     } else if (action === "toggle" && id) {
       sim.toggleReviewStatus(id);
     } else if (action === "delete" && id) {
@@ -788,8 +789,12 @@ server.registerTool(
   {
     title: "滑动 iOS 模拟器屏幕",
     description:
-      "在模拟器屏幕上执行平滑滑动手势，支持归一化坐标 (x1,y1 -> x2,y2) 或逻辑点坐标 (pointX1,pointY1 -> pointX2,pointY2)。",
+      "在模拟器屏幕上执行平滑滑动手势。推荐优先使用语义预设 preset（back 边缘侧滑返回 / scroll_down 向下滚动 / scroll_up 向上滚动 / scroll_left / scroll_right / pull_refresh 下拉刷新 / dismiss_modal 下拉关闭弹窗），也支持自定义归一化坐标 (x1,y1 -> x2,y2) 或逻辑点坐标。",
     inputSchema: {
+      preset: z
+        .enum(["back", "scroll_down", "scroll_up", "scroll_left", "scroll_right", "pull_refresh", "dismiss_modal"])
+        .optional()
+        .describe("推荐：标准 iOS 语义手势预设（如 'back' 为左边缘侧滑返回上一页，'scroll_down' 为上推浏览下方内容）"),
       x1: z.number().min(0).max(1).optional(),
       y1: z.number().min(0).max(1).optional(),
       x2: z.number().min(0).max(1).optional(),
@@ -802,23 +807,26 @@ server.registerTool(
       label: z.string().optional().describe("可选：滑动目的描述"),
     },
   },
-  async ({ x1, y1, x2, y2, pointX1, pointY1, pointX2, pointY2, durationMs = 260, label }) => {
-    const p1 = sim.normalizeCoords({ x: x1, y: y1, pointX: pointX1, pointY: pointY1 });
-    const p2 = sim.normalizeCoords({ x: x2, y: y2, pointX: pointX2, pointY: pointY2 });
+  async ({ preset, x1, y1, x2, y2, pointX1, pointY1, pointX2, pointY2, durationMs, label }) => {
+    const pre = resolveSwipePreset(preset);
+    const p1 = pre ? { x: pre.x1, y: pre.y1 } : sim.normalizeCoords({ x: x1, y: y1, pointX: pointX1, pointY: pointY1 });
+    const p2 = pre ? { x: pre.x2, y: pre.y2 } : sim.normalizeCoords({ x: x2, y: y2, pointX: pointX2, pointY: pointY2 });
+    const dur = durationMs ?? pre?.durationMs ?? 260;
+    const desc = label || pre?.label || "滑动";
     sim.broadcastAgentAction({
       type: "swipe",
       x1: p1.x,
       y1: p1.y,
       x2: p2.x,
       y2: p2.y,
-      label: label || "滑动",
+      label: desc,
     });
-    await sim.sendInput({ type: "swipe", x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, duration: durationMs, steps: 18 });
+    await sim.sendInput({ type: "swipe", x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, duration: dur, steps: 18 });
     return {
       content: [
         {
           type: "text",
-          text: `已执行滑动 (${p1.x.toFixed(2)}, ${p1.y.toFixed(2)}) -> (${p2.x.toFixed(2)}, ${p2.y.toFixed(2)})。`,
+          text: `已执行${desc} (${p1.x.toFixed(2)}, ${p1.y.toFixed(2)}) -> (${p2.x.toFixed(2)}, ${p2.y.toFixed(2)})。`,
         },
       ],
     };
@@ -932,7 +940,10 @@ server.registerTool(
             y2: z.number().min(0).max(1).optional(),
             pointX2: z.number().min(0).optional(),
             pointY2: z.number().min(0).optional(),
-            button: z.enum(["home", "lock", "side", "siri", "shake"]).optional(),
+            preset: z
+              .enum(["back", "scroll_down", "scroll_up", "scroll_left", "scroll_right", "pull_refresh", "dismiss_modal"])
+              .optional(),
+            button: z.enum(["home", "lock", "side", "siri", "shake", "keyboard"]).optional(),
             durationMs: z.number().min(20).max(15000).optional(),
             label: z.string().optional(),
           })
@@ -969,12 +980,15 @@ server.registerTool(
         await new Promise((r) => setTimeout(r, 150));
         log.push(`${i + 1}. 点击 ${desc || `(${pt.x.toFixed(2)}, ${pt.y.toFixed(2)})`}`);
       } else if (s.action === "swipe") {
-        const p1 = sim.normalizeCoords(s);
-        const p2 = sim.normalizeCoords({ x: s.x2, y: s.y2, pointX: s.pointX2, pointY: s.pointY2 });
-        sim.broadcastAgentAction({ type: "swipe", x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, label: s.label || `步骤 ${i + 1}: 滑动` });
-        await sim.sendInput({ type: "swipe", x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, duration: s.durationMs || 260, steps: 16 });
-        await new Promise((r) => setTimeout(r, (s.durationMs || 260) + 120));
-        log.push(`${i + 1}. 滑动 (${p1.x.toFixed(2)},${p1.y.toFixed(2)})->(${p2.x.toFixed(2)},${p2.y.toFixed(2)})`);
+        const pre = resolveSwipePreset(s.preset);
+        const p1 = pre ? { x: pre.x1, y: pre.y1 } : sim.normalizeCoords(s);
+        const p2 = pre ? { x: pre.x2, y: pre.y2 } : sim.normalizeCoords({ x: s.x2, y: s.y2, pointX: s.pointX2, pointY: s.pointY2 });
+        const dur = s.durationMs || pre?.durationMs || 260;
+        const desc = s.label || pre?.label || `步骤 ${i + 1}: 滑动`;
+        sim.broadcastAgentAction({ type: "swipe", x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, label: desc });
+        await sim.sendInput({ type: "swipe", x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, duration: dur, steps: 16 });
+        await new Promise((r) => setTimeout(r, dur + 120));
+        log.push(`${i + 1}. ${desc} (${p1.x.toFixed(2)},${p1.y.toFixed(2)})->(${p2.x.toFixed(2)},${p2.y.toFixed(2)})`);
       } else if (s.action === "type") {
         sim.broadcastAgentAction({ type: "type", label: `步骤 ${i + 1}: 输入文本` });
         await sim.typeText(s.text || "", udid);
@@ -984,6 +998,7 @@ server.registerTool(
         const btn = s.button || "home";
         sim.broadcastAgentAction({ type: "button", label: `步骤 ${i + 1}: ${btn}` });
         if (btn === "shake") await sim.shake(udid);
+        else if (btn === "keyboard") await sim.sendInput({ type: "key-tap", usage: 14, modifiers: [227] });
         else await sim.sendInput({ type: "button-tap", name: btn });
         await new Promise((r) => setTimeout(r, 180));
         log.push(`${i + 1}. 按键 ${btn}`);
@@ -1051,16 +1066,19 @@ server.registerTool(
 server.registerTool(
   "sim_button",
   {
-    title: "按下模拟器硬件键或手势",
-    description: "触发模拟器硬件按键或摇一摇手势（home / lock / side / siri / shake）。",
+    title: "按下模拟器硬件键或系统快捷键",
+    description: "触发模拟器硬件按键或高频快捷动作（home 主屏 / lock 锁屏 / side 侧边键 / siri / shake 摇一摇 / keyboard 切换虚拟软键盘显隐）。",
     inputSchema: {
-      button: z.enum(["home", "lock", "side", "siri", "shake"]).describe("按键名称"),
+      button: z.enum(["home", "lock", "side", "siri", "shake", "keyboard"]).describe("按键名称"),
       udid: z.string().optional(),
     },
   },
   async ({ button, udid }) => {
     if (button === "shake") {
       await sim.shake(udid);
+    } else if (button === "keyboard") {
+      // HID KeyK = 14, Left GUI (Command) = 227 -> Simulator Cmd+K 切换软键盘
+      await sim.sendInput({ type: "key-tap", usage: 14, modifiers: [227] });
     } else {
       await sim.sendInput({ type: "button-tap", name: button });
     }

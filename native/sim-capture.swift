@@ -1,11 +1,11 @@
 // sim-capture.swift
 //
-// Antigravity iOS Simulator 无头帧捕获原生助手（性能优化版）
+// Antigravity iOS Simulator 无头帧捕获原生助手（零尾帧丢失 + 异步编码性能优化版）
 // 特性：
-// 1. 基于 IOSurfaceGetSeed() 检测脏帧：画面静止时完全跳过编码，CPU 占用趋近于 0%
-// 2. GPU 侧按视口真实物理像素自适应降采样（maxWidth）：只裁掉屏幕显示不出的冗余像素，画质零损失、编码提速 2~3 倍
-// 3. 交互自适应帧率：收到活动信号时自动全速（默认 60fps），静止 2 秒后平滑降频节能
-// 4. 运行时通过 stdin JSON 动态调整 udid / quality / fps / maxWidth / activity
+// 1. 独立串行编码队列 encodeQueue：CoreSimulator 屏幕回调 0.01ms 非阻塞返回，绝不拖慢模拟器渲染
+// 2. 尾帧补齐合并器（Trailing-Frame Coalescer）：节流期内的最后一次画面变更自动延时补采，彻底消除转场停在半途残影帧的 Bug
+// 3. 基于 IOSurfaceGetSeed() 检测脏帧：画面静止时完全跳过编码，CPU 占用趋近于 0%
+// 4. GPU 侧按视口物理像素自适应降采样（maxWidth）与运行时 stdin 动态调参
 
 import Foundation
 import CoreImage
@@ -43,7 +43,7 @@ guard let SimServiceContext = NSClassFromString("SimServiceContext") as? NSObjec
 var targetUDID: String? = nil
 var jpegQuality: Double = 0.72
 var maxFps: Double = 60.0
-var maxWidth: Int = 0 // 0 表示不限制，使用原生分辨率
+var maxWidth: Int = 0
 var lastActivityTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
 let configLock = NSLock()
 
@@ -80,17 +80,30 @@ func getConfig() -> (udid: String?, quality: Double, maxFps: Double, maxWidth: I
     return (targetUDID, jpegQuality, maxFps, maxWidth, lastActivityTime)
 }
 
+private var cachedDeveloperDir: String? = nil
+
 func developerDir() -> String {
+    if let cached = cachedDeveloperDir { return cached }
+    if let envDir = ProcessInfo.processInfo.environment["DEVELOPER_DIR"], !envDir.isEmpty {
+        cachedDeveloperDir = envDir
+        return envDir
+    }
     let p = Process()
     p.launchPath = "/usr/bin/xcode-select"
     p.arguments = ["-p"]
     let pipe = Pipe()
     p.standardOutput = pipe
-    do { try p.run() } catch { return "/Applications/Xcode.app/Contents/Developer" }
+    do { try p.run() } catch {
+        let fallback = "/Applications/Xcode.app/Contents/Developer"
+        cachedDeveloperDir = fallback
+        return fallback
+    }
     p.waitUntilExit()
     let s = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
     let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
-    return trimmed.isEmpty ? "/Applications/Xcode.app/Contents/Developer" : trimmed
+    let resolved = trimmed.isEmpty ? "/Applications/Xcode.app/Contents/Developer" : trimmed
+    cachedDeveloperDir = resolved
+    return resolved
 }
 
 // MARK: - 初始化 SimServiceContext 与默认设备集
@@ -186,22 +199,26 @@ func findDisplayDescriptor(_ device: NSObject) -> NSObject? {
     return best
 }
 
-// MARK: - 帧流管理器
+// MARK: - 异步无阻塞帧流管理器（带尾帧自动补采）
 
 final class Stream {
     let descriptor: NSObject
     let device: NSObject
+    let encodeQueue = DispatchQueue(label: "com.antigravity.sim-capture.encode", qos: .userInteractive)
     let ciContext = CIContext(options: [
         .useSoftwareRenderer: false,
         .cacheIntermediates: false,
     ])
     let colorSpace = CGColorSpaceCreateDeviceRGB()
     let stdout = FileHandle.standardOutput
-    let writeLock = NSLock()
+    let stateLock = NSLock()
     let callbackUUID = NSUUID()
     let damageCallbackUUID = NSUUID()
+    let surfSel = NSSelectorFromString("framebufferSurface")
+
     var registered = false
     var damageRegistered = false
+    var stopped = false
     var frameCount = 0
     var lastReportTime = Date()
     var lastFrameTime: CFAbsoluteTime = 0
@@ -211,6 +228,7 @@ final class Stream {
     var height: Int = 0
     var scale: Double = 3.0
     var encoding = false
+    var trailingScheduled = false
 
     init(descriptor: NSObject, device: NSObject) {
         self.descriptor = descriptor
@@ -218,14 +236,18 @@ final class Stream {
         self.scale = deviceScreenScale(device)
     }
 
+    func currentSurface() -> IOSurface? {
+        guard let s = descriptor.perform(surfSel)?.takeUnretainedValue(),
+              CFGetTypeID(s) == IOSurfaceGetTypeID() else { return nil }
+        return unsafeBitCast(s, to: IOSurfaceRef.self) as IOSurface
+    }
+
     func start() {
-        let initial: AnyObject? = descriptor.perform(NSSelectorFromString("framebufferSurface"))?.takeUnretainedValue()
-        if let s = initial, CFGetTypeID(s) == IOSurfaceGetTypeID() {
-            let surf = unsafeBitCast(s, to: IOSurfaceRef.self) as IOSurface
+        if let surf = currentSurface() {
             width = IOSurfaceGetWidth(surf)
             height = IOSurfaceGetHeight(surf)
             emitStreamStarted()
-            handle(surface: surf, force: true)
+            scheduleCapture(force: true)
         }
 
         let regSel = NSSelectorFromString("registerCallbackWithUUID:ioSurfacesChangeCallback:")
@@ -244,7 +266,7 @@ final class Stream {
                     self.height = h
                     self.emitStreamStarted()
                 }
-                self.handle(surface: surf, force: true)
+                self.scheduleCapture(force: true)
             }
             fn(descriptor, regSel, callbackUUID, block)
             registered = true
@@ -256,11 +278,7 @@ final class Stream {
         if let imp = descriptor.method(for: damageSel) {
             let fn = unsafeBitCast(imp, to: DamSig.self)
             let block: @convention(block) (AnyObject?) -> Void = { [weak self] _ in
-                guard let self = self else { return }
-                guard let s = self.descriptor.perform(NSSelectorFromString("framebufferSurface"))?.takeUnretainedValue(),
-                      CFGetTypeID(s) == IOSurfaceGetTypeID() else { return }
-                let surf = unsafeBitCast(s, to: IOSurfaceRef.self) as IOSurface
-                self.handle(surface: surf, force: false)
+                self?.scheduleCapture(force: false)
             }
             fn(descriptor, damageSel, damageCallbackUUID, block)
             damageRegistered = true
@@ -268,6 +286,10 @@ final class Stream {
     }
 
     func stop() {
+        stateLock.lock()
+        stopped = true
+        stateLock.unlock()
+
         if registered {
             let sel = NSSelectorFromString("unregisterIOSurfacesChangeCallbackWithUUID:")
             typealias S = @convention(c) (AnyObject, Selector, NSUUID) -> Void
@@ -301,42 +323,75 @@ final class Stream {
         ])
     }
 
-    func handle(surface: IOSurface, force: Bool) {
+    // 非阻塞调度帧捕获：若正在编码或处于帧率节流窗口内，自动预约一次尾帧补采，绝不丢失动画停稳后的最后一帧
+    func scheduleCapture(force: Bool) {
         let cfg = getConfig()
         let nowAbs = CFAbsoluteTimeGetCurrent()
-        let seed = IOSurfaceGetSeed(surface)
-
-        // 交互自适应帧率：近期有交互时满速，完全静止超过 2.5s 时柔和降至 15fps 节能（仍保持动画流畅）
         let isActive = (nowAbs - cfg.lastActivity) < 2.5
         let effectiveFps = isActive ? cfg.maxFps : min(cfg.maxFps, 15.0)
         let minInterval = 1.0 / effectiveFps
 
-        objc_sync_enter(self)
-        if encoding {
-            objc_sync_exit(self)
+        stateLock.lock()
+        if stopped {
+            stateLock.unlock()
             return
         }
-        // 画面版本号未变且已发过首帧时直接跳过编码，静止零 CPU
-        if !force && hasSentInitial && seed == lastSeed {
-            objc_sync_exit(self)
-            return
-        }
-        if !force && (nowAbs - lastFrameTime) < minInterval {
-            objc_sync_exit(self)
+        let elapsed = nowAbs - lastFrameTime
+        if !force && (encoding || elapsed < minInterval) {
+            if !trailingScheduled {
+                trailingScheduled = true
+                let waitSec = max(0.014, minInterval - max(0, elapsed))
+                stateLock.unlock()
+                encodeQueue.asyncAfter(deadline: .now() + waitSec) { [weak self] in
+                    guard let self = self else { return }
+                    self.stateLock.lock()
+                    self.trailingScheduled = false
+                    let canRun = !self.stopped && !self.encoding
+                    if canRun { self.encoding = true }
+                    self.stateLock.unlock()
+                    if canRun { self.encodeLatestSurface(force: false) }
+                }
+            } else {
+                stateLock.unlock()
+            }
             return
         }
         encoding = true
-        lastFrameTime = nowAbs
-        lastSeed = seed
-        hasSentInitial = true
-        objc_sync_exit(self)
+        stateLock.unlock()
 
+        encodeQueue.async { [weak self] in
+            self?.encodeLatestSurface(force: force)
+        }
+    }
+
+    private func encodeLatestSurface(force: Bool) {
+        var didCaptureDirtyWhileEncoding = false
+        var startSeed: UInt32 = 0
         defer {
-            objc_sync_enter(self)
+            stateLock.lock()
             encoding = false
-            objc_sync_exit(self)
+            let shouldFollowUp = !stopped && didCaptureDirtyWhileEncoding && !trailingScheduled
+            stateLock.unlock()
+            if shouldFollowUp {
+                scheduleCapture(force: false)
+            }
         }
 
+        guard let surface = currentSurface() else { return }
+        let seed = IOSurfaceGetSeed(surface)
+        startSeed = seed
+
+        stateLock.lock()
+        if !force && hasSentInitial && seed == lastSeed {
+            stateLock.unlock()
+            return
+        }
+        lastFrameTime = CFAbsoluteTimeGetCurrent()
+        lastSeed = seed
+        hasSentInitial = true
+        stateLock.unlock()
+
+        let cfg = getConfig()
         let w = IOSurfaceGetWidth(surface)
         let h = IOSurfaceGetHeight(surface)
         if w != width || h != height {
@@ -346,7 +401,6 @@ final class Stream {
         }
 
         var ci = CIImage(ioSurface: surface)
-        // GPU 侧按实际视口物理宽度无损感降采样（只在面板显示宽度小于原生像素时生效）
         if cfg.maxWidth > 0 && w > cfg.maxWidth {
             let ratio = CGFloat(cfg.maxWidth) / CGFloat(w)
             ci = ci.transformed(by: CGAffineTransform(scaleX: ratio, y: ratio))
@@ -363,12 +417,16 @@ final class Stream {
 
         var lenBE = UInt32(jpeg.count).bigEndian
         let header = withUnsafeBytes(of: &lenBE) { Data($0) }
-        writeLock.lock(); defer { writeLock.unlock() }
         do {
             try stdout.write(contentsOf: header)
             try stdout.write(contentsOf: jpeg)
         } catch {
             exit(0)
+        }
+
+        // 编码期间如果画面又更新了版本号，标记尾帧追补
+        if IOSurfaceGetSeed(surface) != startSeed {
+            didCaptureDirtyWhileEncoding = true
         }
 
         frameCount += 1
@@ -402,14 +460,19 @@ DispatchQueue.global(qos: .utility).async {
             guard !lineData.isEmpty,
                   let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
                   let cmd = obj["cmd"] as? String else { continue }
+            var triggerImmediateFrame = false
             configLock.lock()
             if cmd == "quality", let q = obj["value"] as? Double {
                 jpegQuality = min(0.95, max(0.25, q))
+                triggerImmediateFrame = true
             } else if cmd == "fps", let f = obj["value"] as? Double {
                 maxFps = min(60.0, max(5.0, f))
             } else if cmd == "maxWidth", let mw = obj["value"] as? Int {
-                // 限制下限 480px 确保清晰度不受损
-                maxWidth = mw <= 0 ? 0 : max(480, mw)
+                let nextW = mw <= 0 ? 0 : max(480, mw)
+                if nextW != maxWidth {
+                    maxWidth = nextW
+                    triggerImmediateFrame = true
+                }
             } else if cmd == "activity" {
                 lastActivityTime = CFAbsoluteTimeGetCurrent()
             } else if cmd == "udid" {
@@ -417,6 +480,10 @@ DispatchQueue.global(qos: .utility).async {
                 targetUDID = (v?.isEmpty ?? true) ? nil : v
             }
             configLock.unlock()
+            // 当视口放大或画质调高时，立即重编一帧高清画面，即使当前画面静止也无需等下次触控才变清晰！
+            if triggerImmediateFrame {
+                currentStream?.scheduleCapture(force: true)
+            }
         }
     }
 }

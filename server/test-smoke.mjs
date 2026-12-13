@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { SimulatorManager } from "./sim-manager.mjs";
+import { SimulatorManager, resolveSwipePreset } from "./sim-manager.mjs";
 import { computeDesiredDisabled, getSlimStatus, readDisabledStore, writeDisabledStore } from "./sim-slim.mjs";
 
 const PLUGIN_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
@@ -43,10 +43,39 @@ console.log("1. 测试安全输入校验、评审单持久化与磁盘自动回�
   await assert.rejects(() => sim.launchApp("com.bad;rm -rf /"), /无效的 Bundle ID/);
   await assert.rejects(() => sim.terminateApp("bad id with space"), /无效的 Bundle ID/);
 
-  // 评审单 CRUD + 持久化
+  // 语义手势预设校验
+  const backPreset = resolveSwipePreset("back");
+  assert.ok(backPreset && backPreset.x1 < 0.05 && backPreset.x2 > 0.75, "back 预设应从左边缘滑向右端");
+  assert.ok(resolveSwipePreset("scroll_down")?.y2 < resolveSwipePreset("scroll_down")?.y1, "scroll_down 应向上推动内容");
+  assert.equal(resolveSwipePreset("unknown_preset"), null);
+
+  // 原生三大二进制编译缓存验证（sim-capture / sim-input / sim-vision）
+  if (process.platform === "darwin") {
+    const bins = await sim.ensureBinaries();
+    assert.ok(fs.existsSync(bins.captureBin) && fs.existsSync(bins.inputBin) && fs.existsSync(bins.visionBin), "三个原生二进制应全部成功编译");
+  }
+
+  // 设备列表缓存与主动失效机制验证
+  const d1 = await sim.listDevices();
+  const t0 = Date.now();
+  const d2 = await sim.listDevices();
+  assert.equal(d1, d2, "TTL 窗口内 listDevices 应直接命中内存缓存引用");
+  assert.ok(Date.now() - t0 < 15, "内存缓存读取应小于 15ms");
+  sim.invalidateDevicesCache();
+  assert.equal(sim._devicesCache, null, "invalidateDevicesCache 应清空缓存");
+
+  // 评审单 CRUD + 缩略图持久化
   const tinyPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
-  const added = sim.addReview({ title: "测试页面", imageDataUrl: tinyPng, items: [{ index: 1, comment: "按钮偏左" }], strokeCount: 1 });
+  const tinyThumb = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/";
+  const added = sim.addReview({
+    title: "测试页面",
+    imageDataUrl: tinyPng,
+    thumbDataUrl: tinyThumb,
+    items: [{ index: 1, comment: "按钮偏左" }],
+    strokeCount: 1,
+  });
   assert.ok(added.id && fs.existsSync(added.imagePath));
+  assert.equal(added.thumbDataUrl, tinyThumb, "合法缩略图应被保存");
 
   // 写入 30 个过期临时文件，验证自动清理保留 25 个且不误删评审单引用的截图
   for (let i = 0; i < 30; i++) {
@@ -63,6 +92,7 @@ console.log("1. 测试安全输入校验、评审单持久化与磁盘自动回�
   const sim2 = new SimulatorManager({ pluginRoot: PLUGIN_ROOT, dataDir: tmpData });
   assert.equal(sim2.listReviews().length, 1);
   assert.equal(sim2.listReviews()[0].title, "测试页面");
+  assert.equal(sim2.listReviews()[0].thumbDataUrl, tinyThumb, "重启后缩略图应完整恢复");
   sim2.toggleReviewStatus(added.id);
   assert.equal(sim2.listReviews()[0].status, "resolved");
   sim2.deleteReview(added.id);

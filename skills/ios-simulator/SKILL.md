@@ -16,14 +16,16 @@ description: >-
 
 ## 2. 人机协同精准操控最佳实践
 1. **先用 `sim_inspect_screen` 极速看懂页面**：毫秒级通过 macOS 原生 Vision OCR 获取全部文字与短引用 `@t1, @t2...`，省 token 且极快。
-2. **优先语义点击，告别盲猜坐标**：
+2. **优先语义点击与语义手势，告别盲猜坐标**：
    - 看到按钮/文字直接用 `sim_tap(text: "登录")` 或 `sim_tap(ref: "@t3")`（如点击标签下方输入框可搭配 `offsetY: 0.05`）。
+   - 页面返回、滚动与下拉刷新优先使用 `sim_swipe(preset: "back" | "scroll_down" | "scroll_up" | "pull_refresh" | "dismiss_modal")`；弹出/收起虚拟软键盘使用 `sim_button(button: "keyboard")`。
    - 遇到无文字的纯图标按钮时，调用 `sim_screenshot(som: true, grid: true)` 获取带 `@t` 编号框 + 10×20 坐标网格的截图再精准点击。
 3. **用 `sim_batch` + `wait_text` 一次跑完多步流程**：
    - 将多步交互合并为一次 `sim_batch`（例如 `tap(text:"手机号") → type("138...") → tap(text:"登录") → wait_text("首页")`），自动等动画稳定并返回结果截图。
    - 等待页面异步加载优先用 `sim_wait_text`（支持 `disappear: true` 等待加载提示消失）或 `sim_wait_settled`。
-4. **环境调试与一键诊断**：
+4. **环境调试、一键诊断与内存极速瘦身**：
    - 遇到白屏、报错或点击无响应时，直接调用 `sim_diagnose` 一次性拿回「稳定高清截图 + 设备信息 + 近期报错日志」。
+   - 多开模拟器或本机内存紧张时，调用 `sim_slim(enable: true)` 可一键禁用 ~170 个无关后台服务（内存占用最高直降约 78%），支持 `exceptCategories` 保留指定服务或 `enable: false` 一键恢复原厂。
    - `sim_appearance` 一键切换 `light` / `dark` 验证主题适配；`sim_open_url` 测试 Deep Link；`sim_app_control` 管理 App。
 
 ## 3. 处理用户的 UI 标注反馈

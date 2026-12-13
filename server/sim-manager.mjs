@@ -24,6 +24,22 @@ const UDID_RE = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0
 const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
 const BUNDLE_ID_RE = /^[A-Za-z0-9._-]+$/;
 
+// 标准 iOS 高频导航与滚动手势预设（供 sim_swipe / sim_batch 语义化调用）
+export const SWIPE_PRESETS = {
+  back: { x1: 0.025, y1: 0.52, x2: 0.82, y2: 0.52, durationMs: 240, label: "边缘侧滑返回" },
+  scroll_down: { x1: 0.5, y1: 0.76, x2: 0.5, y2: 0.24, durationMs: 280, label: "向下滚动内容" },
+  scroll_up: { x1: 0.5, y1: 0.26, x2: 0.5, y2: 0.76, durationMs: 280, label: "向上滚动内容" },
+  scroll_left: { x1: 0.84, y1: 0.5, x2: 0.16, y2: 0.5, durationMs: 250, label: "向左翻页" },
+  scroll_right: { x1: 0.16, y1: 0.5, x2: 0.84, y2: 0.5, durationMs: 250, label: "向右翻页" },
+  pull_refresh: { x1: 0.5, y1: 0.22, x2: 0.5, y2: 0.78, durationMs: 380, label: "下拉刷新" },
+  dismiss_modal: { x1: 0.5, y1: 0.32, x2: 0.5, y2: 0.88, durationMs: 260, label: "下拉关闭弹窗" },
+};
+
+export function resolveSwipePreset(preset) {
+  if (!preset || typeof preset !== "string") return null;
+  return SWIPE_PRESETS[preset] || null;
+}
+
 // ASCII 字符到 USB HID Usage Code 的映射表（用于 sim_type 文本输入）
 const ASCII_TO_HID = (() => {
   const map = new Map();
@@ -92,6 +108,10 @@ export class SimulatorManager {
     this._compilePromise = null;
     this._streamingPromise = null;
     this._inputPromise = null;
+    this._devicesCache = null;
+    this._devicesCacheAt = 0;
+    this._listDevicesPromise = null;
+    this._cachedXcodePath = "";
     this.streamMeta = {
       status: "idle", // idle | streaming | no-booted-device | waiting-display | error
       deviceUDID: "",
@@ -213,18 +233,21 @@ export class SimulatorManager {
     };
   }
 
-  // 等待画面连续 quietMs 无新帧更新（转场动画/渲染稳定检测）
+  // 等待画面连续 quietMs 无新帧更新（转场动画/渲染稳定检测；若无帧流则 650ms 快速短路避免空等）
   async waitSettled({ quietMs = 260, timeoutMs = 4000 } = {}) {
     await this.ensureStreaming().catch(() => {});
     const start = Date.now();
-    // 至少给 120ms 让动作触发的动画开始渲染
     await new Promise((r) => setTimeout(r, 120));
     while (Date.now() - start < timeoutMs) {
+      const elapsed = Date.now() - start;
+      if (this.latestFrameTime === 0 && elapsed >= 650) {
+        return { settled: false, elapsedMs: elapsed };
+      }
       const idleFor = Date.now() - this.latestFrameTime;
       if (this.latestFrameTime > 0 && idleFor >= quietMs) {
-        return { settled: true, elapsedMs: Date.now() - start };
+        return { settled: true, elapsedMs: elapsed };
       }
-      await new Promise((r) => setTimeout(r, 60));
+      await new Promise((r) => setTimeout(r, 55));
     }
     return { settled: false, elapsedMs: Date.now() - start };
   }
@@ -371,8 +394,14 @@ export class SimulatorManager {
       return checks;
     }
     try {
-      const { stdout } = await execFileAsync("/usr/bin/xcode-select", ["-p"]);
-      checks.xcodePath = stdout.trim();
+      if (!this._cachedXcodePath) {
+        const { stdout } = await execFileAsync("/usr/bin/xcode-select", ["-p"]);
+        const p = stdout.trim();
+        if (p.includes(".app/Contents/Developer")) this._cachedXcodePath = p;
+        checks.xcodePath = p;
+      } else {
+        checks.xcodePath = this._cachedXcodePath;
+      }
       checks.hasFullXcode = checks.xcodePath.includes(".app/Contents/Developer");
       if (!checks.hasFullXcode) {
         checks.hints.push("当前指向 Command Line Tools，请执行: sudo xcode-select -s /Applications/Xcode.app");
@@ -395,43 +424,63 @@ export class SimulatorManager {
     return checks;
   }
 
-  // 列出所有可用的 iOS 模拟器
-  async listDevices() {
-    const { stdout } = await execFileAsync("/usr/bin/xcrun", ["simctl", "list", "devices", "available", "--json"], {
-      maxBuffer: 10 * 1024 * 1024,
-    });
-    const parsed = JSON.parse(stdout);
-    const list = [];
-    for (const [runtimeKey, devices] of Object.entries(parsed.devices || {})) {
-      if (!runtimeKey.includes("iOS")) continue;
-      const runtimeMatch = runtimeKey.match(/iOS[-.](\d+)[-.](\d+)/);
-      const osVersion = runtimeMatch ? `iOS ${runtimeMatch[1]}.${runtimeMatch[2]}` : runtimeKey;
-      const osMajor = runtimeMatch ? Number(runtimeMatch[1]) : 0;
-      const osMinor = runtimeMatch ? Number(runtimeMatch[2]) : 0;
+  // 使设备列表短缓存立即失效（在启动/关机/删除/瘦身等状态变更后调用）
+  invalidateDevicesCache() {
+    this._devicesCache = null;
+    this._devicesCacheAt = 0;
+  }
 
-      for (const d of devices) {
-        if (d.isAvailable === false) continue;
-        list.push({
-          udid: d.udid,
-          name: d.name,
-          state: d.state,
-          osVersion,
-          osScore: osMajor * 100 + osMinor,
-          deviceTypeIdentifier: d.deviceTypeIdentifier || "",
-        });
-      }
+  // 列出所有可用的 iOS 模拟器（带 1.5s 短 TTL 缓存与并发单飞锁，大幅降低连续工具调用的 simctl 开销）
+  async listDevices({ force = false } = {}) {
+    const now = Date.now();
+    if (!force && this._devicesCache && now - this._devicesCacheAt < 1500) {
+      return this._devicesCache;
     }
-    // 排序：已启动优先 > iOS 版本高优先 > iPhone Pro 优先 > 名称字典序
-    list.sort((a, b) => {
-      if (a.state === "Booted" && b.state !== "Booted") return -1;
-      if (b.state === "Booted" && a.state !== "Booted") return 1;
-      if (b.osScore !== a.osScore) return b.osScore - a.osScore;
-      const aPhone = a.name.includes("iPhone") ? 1 : 0;
-      const bPhone = b.name.includes("iPhone") ? 1 : 0;
-      if (bPhone !== aPhone) return bPhone - aPhone;
-      return b.name.localeCompare(a.name);
+    if (!force && this._listDevicesPromise) {
+      return this._listDevicesPromise;
+    }
+    this._listDevicesPromise = (async () => {
+      const { stdout } = await execFileAsync("/usr/bin/xcrun", ["simctl", "list", "devices", "available", "--json"], {
+        maxBuffer: 10 * 1024 * 1024,
+      });
+      const parsed = JSON.parse(stdout);
+      const list = [];
+      for (const [runtimeKey, devices] of Object.entries(parsed.devices || {})) {
+        if (!runtimeKey.includes("iOS")) continue;
+        const runtimeMatch = runtimeKey.match(/iOS[-.](\d+)[-.](\d+)/);
+        const osVersion = runtimeMatch ? `iOS ${runtimeMatch[1]}.${runtimeMatch[2]}` : runtimeKey;
+        const osMajor = runtimeMatch ? Number(runtimeMatch[1]) : 0;
+        const osMinor = runtimeMatch ? Number(runtimeMatch[2]) : 0;
+
+        for (const d of devices) {
+          if (d.isAvailable === false) continue;
+          list.push({
+            udid: d.udid,
+            name: d.name,
+            state: d.state,
+            osVersion,
+            osScore: osMajor * 100 + osMinor,
+            deviceTypeIdentifier: d.deviceTypeIdentifier || "",
+          });
+        }
+      }
+      // 排序：已启动优先 > iOS 版本高优先 > iPhone Pro 优先 > 名称字典序
+      list.sort((a, b) => {
+        if (a.state === "Booted" && b.state !== "Booted") return -1;
+        if (b.state === "Booted" && a.state !== "Booted") return 1;
+        if (b.osScore !== a.osScore) return b.osScore - a.osScore;
+        const aPhone = a.name.includes("iPhone") ? 1 : 0;
+        const bPhone = b.name.includes("iPhone") ? 1 : 0;
+        if (bPhone !== aPhone) return bPhone - aPhone;
+        return b.name.localeCompare(a.name);
+      });
+      this._devicesCache = list;
+      this._devicesCacheAt = Date.now();
+      return list;
+    })().finally(() => {
+      this._listDevicesPromise = null;
     });
-    return list;
+    return this._listDevicesPromise;
   }
 
   // 获取当前目标 UDID（若原绑定设备已关机，自动平滑切换到当前运行中的模拟器）
@@ -481,13 +530,15 @@ export class SimulatorManager {
     }
 
     await this.selectDevice(target);
-    const devices = await this.listDevices();
+    this.invalidateDevicesCache();
+    const devices = await this.listDevices({ force: true });
     return devices.find((d) => d.udid === target) || { udid: target, state: "Booted" };
   }
 
   async shutdownDevice(udid) {
     const target = await this.resolveTargetUDID(udid);
     await execFileAsync("/usr/bin/xcrun", ["simctl", "shutdown", target], { timeout: 20_000 });
+    this.invalidateDevicesCache();
     if (this.targetUDID === target) {
       this.targetUDID = "";
     }
@@ -496,7 +547,7 @@ export class SimulatorManager {
 
   // 一键关闭除指定 UDID 之外的所有运行中模拟器
   async shutdownOtherDevices(keepUdid) {
-    const devices = await this.listDevices();
+    const devices = await this.listDevices({ force: true });
     const booted = devices.filter((d) => d.state === "Booted");
     const keep = keepUdid && UDID_RE.test(keepUdid) ? keepUdid : (this.streamMeta.deviceUDID || booted[0]?.udid || "");
     const closed = [];
@@ -509,6 +560,7 @@ export class SimulatorManager {
         // 忽略单个设备关闭失败
       }
     }
+    this.invalidateDevicesCache();
     return { ok: true, kept: keep, closed };
   }
 
@@ -523,6 +575,7 @@ export class SimulatorManager {
       // 已关机时忽略
     }
     await execFileAsync("/usr/bin/xcrun", ["simctl", "delete", udid], { timeout: 20_000 });
+    this.invalidateDevicesCache();
     if (this.targetUDID === udid) {
       this.targetUDID = "";
     }
@@ -554,6 +607,7 @@ export class SimulatorManager {
       this.targetUDID = target;
     }
 
+    this.invalidateDevicesCache();
     await this.ensureStreaming().catch(() => {});
     return { ok: true, hardReboot, target: this.targetUDID || this.streamMeta.deviceUDID };
   }
@@ -604,6 +658,7 @@ export class SimulatorManager {
 
     if (reboot) {
       await this.bootDevice(target);
+      this.invalidateDevicesCache();
       await this.ensureStreaming().catch(() => {});
       await new Promise((r) => setTimeout(r, 1500));
     }
@@ -700,7 +755,7 @@ export class SimulatorManager {
     return this.reviews;
   }
 
-  addReview({ title, imageDataUrl, items = [], strokeCount = 0, deviceName = "", appearance = "light" }) {
+  addReview({ title, imageDataUrl, thumbDataUrl = "", items = [], strokeCount = 0, deviceName = "", appearance = "light" }) {
     let imageId = "";
     let imagePath = "";
     let imageUri = "";
@@ -710,6 +765,9 @@ export class SimulatorManager {
       imagePath = saved.path;
       imageUri = `sim://screenshot/${saved.id}`;
     }
+    const safeThumb = typeof thumbDataUrl === "string" && thumbDataUrl.startsWith("data:image/") && thumbDataUrl.length < 32_000
+      ? thumbDataUrl
+      : "";
     const entry = {
       id: `rev-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`,
       title: title || items[0]?.comment?.slice(0, 24) || `页面评审 (${items.length} 处标注)`,
@@ -722,6 +780,7 @@ export class SimulatorManager {
       imageId,
       imagePath,
       imageUri,
+      thumbDataUrl: safeThumb,
     };
     this.reviews.unshift(entry);
     if (this.reviews.length > 50) this.reviews = this.reviews.slice(0, 50);

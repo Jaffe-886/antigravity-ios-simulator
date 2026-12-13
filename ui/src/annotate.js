@@ -80,6 +80,42 @@ export function renderAnnotatedDataUrl(canvasEl, annotations, strokes) {
   return out.toDataURL("image/png");
 }
 
+// 生成轻量级微缩预览图（~4KB JPEG，<0.5ms 同步生成），供跨页面评审清单卡片零延迟展示缩略图
+export function renderAnnotatedThumbnailDataUrl(canvasEl, annotations, strokes, targetWidth = 108) {
+  if (!canvasEl || !canvasEl.width || !canvasEl.height) return "";
+  const ratio = Math.min(1, targetWidth / canvasEl.width);
+  const tw = Math.max(36, Math.round(canvasEl.width * ratio));
+  const th = Math.max(64, Math.round(canvasEl.height * ratio));
+  const thumb = document.createElement("canvas");
+  thumb.width = tw;
+  thumb.height = th;
+  const tctx = thumb.getContext("2d");
+  tctx.drawImage(canvasEl, 0, 0, tw, th);
+  for (const st of strokes || []) {
+    if (!st.points || st.points.length < 2) continue;
+    tctx.save();
+    tctx.strokeStyle = st.color;
+    tctx.lineWidth = 1.4;
+    tctx.beginPath();
+    tctx.moveTo(st.points[0].x * tw, st.points[0].y * th);
+    for (let i = 1; i < st.points.length; i++) {
+      tctx.lineTo(st.points[i].x * tw, st.points[i].y * th);
+    }
+    tctx.stroke();
+    tctx.restore();
+  }
+  for (const ann of annotations || []) {
+    tctx.save();
+    tctx.strokeStyle = ann.color;
+    tctx.lineWidth = 1.6;
+    tctx.fillStyle = ann.color + "28";
+    tctx.strokeRect(ann.x * tw, ann.y * th, Math.max(6, ann.w * tw), Math.max(6, ann.h * th));
+    tctx.fillRect(ann.x * tw, ann.y * th, Math.max(6, ann.w * tw), Math.max(6, ann.h * th));
+    tctx.restore();
+  }
+  return thumb.toDataURL("image/jpeg", 0.72);
+}
+
 export function renderInkSvgMarkup(strokes) {
   return strokes
     .map((st) => {

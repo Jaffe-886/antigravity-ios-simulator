@@ -1,13 +1,13 @@
 // sim-input.m
 //
-// Antigravity iOS Simulator 无头 HID 输入转发原生助手
+// Antigravity iOS Simulator 无头 HID 输入转发原生助手（断连自愈 + 物理缓动增强版）
 // 通过 stdin 接收 NDJSON 指令，合成 Indigo HID 消息并经由 SimulatorKit 的
 // SimDeviceLegacyHIDClient 发送至目标模拟器，无需打开 Simulator.app。
 //
-// 相比原版增强：
-// 1. 支持运行时 {"type":"target","udid":"..."} 动态切换目标模拟器并重建 HID 会话
-// 2. 原生支持平滑插值滑动 {"type":"swipe","x1":0..1,"y1":0..1,"x2":0..1,"y2":0..1,"duration":300,"steps":18}
-// 3. 完整支持 touch / tap / button / button-tap / key / keyboard / key-tap
+// 核心增强：
+// 1. Mach 端口失效 / 设备重启自动重连（gHidNeedsReconnect + 设备状态实时校验），彻底根治重启后点击静默失效
+// 2. developerDir 静态缓存，消除重复 fork xcode-select 子进程开销
+// 3. 坐标 [0, 1] 安全钳制 + 物理缓出滑动曲线（自然触发 UIScrollView 惯性减速）
 
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -17,6 +17,8 @@
 #import <mach/mach.h>
 #import <mach/mach_time.h>
 #import <malloc/malloc.h>
+#import <math.h>
+#import <stdatomic.h>
 
 #pragma pack(push, 4)
 
@@ -97,6 +99,11 @@ typedef IndigoMessage *(*IndigoButtonFn)(int keyCode, int op, int target);
 typedef IndigoMessage *(*IndigoKeyboardFn)(uint32_t usageCode, int op);
 typedef IndigoMessage *(*IndigoMouseFn)(CGPoint *point0, CGPoint *point1, int target, int eventType, BOOL extra);
 
+static inline double clamp01(double v) {
+    if (isnan(v) || isinf(v)) return 0.5;
+    return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+}
+
 static void elog(NSString *fmt, ...) {
     va_list a; va_start(a, fmt);
     NSString *s = [[NSString alloc] initWithFormat:fmt arguments:a];
@@ -106,15 +113,25 @@ static void elog(NSString *fmt, ...) {
 }
 
 static NSString *developerDir(void) {
-    NSTask *t = [NSTask new];
-    t.launchPath = @"/usr/bin/xcode-select";
-    t.arguments = @[@"-p"];
-    NSPipe *p = [NSPipe pipe];
-    t.standardOutput = p;
-    @try { [t launch]; [t waitUntilExit]; } @catch (id e) {}
-    NSString *s = [[NSString alloc] initWithData:p.fileHandleForReading.readDataToEndOfFile encoding:NSUTF8StringEncoding];
-    s = [s stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    return s.length ? s : @"/Applications/Xcode.app/Contents/Developer";
+    static NSString *cached = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSString *env = NSProcessInfo.processInfo.environment[@"DEVELOPER_DIR"];
+        if (env.length > 0) {
+            cached = env;
+            return;
+        }
+        NSTask *t = [NSTask new];
+        t.launchPath = @"/usr/bin/xcode-select";
+        t.arguments = @[@"-p"];
+        NSPipe *p = [NSPipe pipe];
+        t.standardOutput = p;
+        @try { [t launch]; [t waitUntilExit]; } @catch (id e) {}
+        NSString *s = [[NSString alloc] initWithData:p.fileHandleForReading.readDataToEndOfFile encoding:NSUTF8StringEncoding];
+        s = [s stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        cached = s.length ? s : @"/Applications/Xcode.app/Contents/Developer";
+    });
+    return cached;
 }
 
 static id sharedServiceContext(void) {
@@ -139,7 +156,9 @@ static id defaultDeviceSet(id ctx) {
 
 static NSString *gTargetUDID = nil;
 static NSString *gConnectedUDID = nil;
+static id gConnectedDevice = nil;
 static id gHidClient = nil;
+static atomic_bool gHidNeedsReconnect = false;
 static BOOL gFrameworksLoaded = NO;
 static IndigoButtonFn gButtonFn = NULL;
 static IndigoKeyboardFn gKeyboardFn = NULL;
@@ -164,10 +183,15 @@ static id findBootedDevice(id deviceSet) {
 
 static BOOL ensureHID(void) {
     if (gHidClient) {
-        if (!gTargetUDID.length || [gTargetUDID caseInsensitiveCompare:gConnectedUDID] == NSOrderedSame) {
+        BOOL broken = atomic_exchange(&gHidNeedsReconnect, false);
+        NSNumber *devState = gConnectedDevice ? [gConnectedDevice valueForKey:@"state"] : nil;
+        BOOL stillBooted = (devState && devState.intValue == 3);
+        BOOL matchTarget = (!gTargetUDID.length || [gTargetUDID caseInsensitiveCompare:gConnectedUDID] == NSOrderedSame);
+        if (!broken && stillBooted && matchTarget) {
             return YES;
         }
         gHidClient = nil;
+        gConnectedDevice = nil;
         gConnectedUDID = nil;
     }
 
@@ -227,24 +251,34 @@ static BOOL ensureHID(void) {
     id client = initFn(alloc, sel, dev, &err);
     if (!client) { elog(@"[sim-input] 初始化 HID 客户端失败: %@", err); return NO; }
     gHidClient = client;
+    gConnectedDevice = dev;
     gConnectedUDID = [[dev valueForKey:@"UDID"] description];
+    atomic_store(&gHidNeedsReconnect, false);
     elog(@"[sim-input] HID 就绪 dev=%@ udid=%@", [dev valueForKey:@"name"], gConnectedUDID);
     return YES;
 }
 
 static void sendIndigo(IndigoMessage *msg) {
-    if (!gHidClient || !msg) return;
+    if (!gHidClient || !msg) {
+        if (msg) free(msg);
+        return;
+    }
     SEL sel = @selector(sendWithMessage:freeWhenDone:completionQueue:completion:);
     void (^cb)(NSError *) = ^(NSError *err) {
-        if (err) elog(@"[sim-input] 发送失败: %@", err);
+        if (err) {
+            atomic_store(&gHidNeedsReconnect, true);
+            elog(@"[sim-input] 发送失败 (已标记下次自动重连): %@", err);
+        }
     };
     void (*sendFn)(id, SEL, IndigoMessage *, BOOL, dispatch_queue_t, void(^)(NSError *)) =
         (void (*)(id, SEL, IndigoMessage *, BOOL, dispatch_queue_t, void(^)(NSError *)))objc_msgSend;
     sendFn(gHidClient, sel, msg, YES, gSendQueue, cb);
 }
 
-static void sendTouch(double xRatio, double yRatio, BOOL down) {
+static void sendTouch(double rawX, double rawY, BOOL down) {
     if (!gMouseFn) return;
+    double xRatio = clamp01(rawX);
+    double yRatio = clamp01(rawY);
     CGPoint pt = CGPointMake(xRatio, yRatio);
     int evtType = down ? ButtonEventTypeDown : ButtonEventTypeUp;
     IndigoMessage *seed = gMouseFn(&pt, NULL, 0x32, evtType, NO);
@@ -311,7 +345,9 @@ static void sendKeyTap(uint32_t usage, NSArray *modifiers) {
     }
 }
 
-static void sendSwipe(double x1, double y1, double x2, double y2, int durationMs, int steps) {
+static void sendSwipe(double rawX1, double rawY1, double rawX2, double rawY2, int durationMs, int steps) {
+    double x1 = clamp01(rawX1), y1 = clamp01(rawY1);
+    double x2 = clamp01(rawX2), y2 = clamp01(rawY2);
     if (steps < 2) steps = 2;
     if (steps > 60) steps = 60;
     if (durationMs < 50) durationMs = 50;
@@ -319,7 +355,9 @@ static void sendSwipe(double x1, double y1, double x2, double y2, int durationMs
     useconds_t stepDelay = (useconds_t)((durationMs * 1000) / steps);
     sendTouch(x1, y1, YES);
     for (int i = 1; i <= steps; i++) {
-        double t = (double)i / (double)steps;
+        double linearT = (double)i / (double)steps;
+        // 自然手指缓出曲线：起步干脆跨越拖拽阈值，收尾保留速度触发惯性
+        double t = 1.0 - pow(1.0 - linearT, 1.65);
         double cx = x1 + (x2 - x1) * t;
         double cy = y1 + (y2 - y1) * t;
         usleep(stepDelay);
@@ -335,6 +373,7 @@ static void processEvent(NSDictionary *evt) {
         NSString *u = evt[@"udid"];
         gTargetUDID = (u && [u isKindOfClass:NSString.class] && u.length) ? u : nil;
         gHidClient = nil;
+        gConnectedDevice = nil;
         gConnectedUDID = nil;
         ensureHID();
         return;
@@ -415,7 +454,6 @@ int main(int argc, const char **argv) {
                 id obj = [NSJSONSerialization JSONObjectWithData:line options:0 error:nil];
                 if ([obj isKindOfClass:NSDictionary.class]) {
                     NSDictionary *evt = (NSDictionary *)obj;
-                    // 高频实时触摸立即处理，耗时复合手势异步派发避免阻塞 stdin 读取
                     NSString *t = evt[@"type"];
                     if ([t isEqualToString:@"touch"] || [t isEqualToString:@"target"]) {
                         processEvent(evt);
