@@ -431,12 +431,12 @@ export function getSlimStatus(udid, storeRoot = DEFAULT_STORE_ROOT) {
   };
 }
 
-// 统计指定已启动模拟器的实时进程数与内存占用（扫描其 launchd_sim 进程树）
-export async function measureSimulatorStats(udid) {
+// 统计指定已启动模拟器的实时进程数与真实独占物理内存（优先通过内核 proc_pid_rusage 读取 phys_footprint，避免 dyld 共享库在 200+ 子进程间被 RSS 重复累加）
+export async function measureSimulatorStats(udid, footprintBin = "") {
   try {
     const { stdout } = await execFileAsync("/bin/ps", ["-axo", "pid=,ppid=,rss=,command="], {
       maxBuffer: 8 * 1024 * 1024,
-      timeout: 5000,
+      timeout: 4000,
     });
     const procs = [];
     let rootPid = -1;
@@ -477,12 +477,25 @@ export async function measureSimulatorStats(udid) {
       }
     }
 
-    // 尝试用 macOS 原生 vmmap/footprint 或准确估算 phys_footprint（回退 RSS）
+    let memoryMB = Math.round(totalRssKB / 1024);
+    if (footprintBin && fs.existsSync(footprintBin)) {
+      try {
+        const pidArgs = ["--footprint", ...Array.from(visited, String)];
+        const { stdout: fpOut } = await execFileAsync(footprintBin, pidArgs, { timeout: 2000 });
+        const bytes = Number(fpOut.trim());
+        if (Number.isFinite(bytes) && bytes > 0) {
+          memoryMB = Math.round(bytes / (1024 * 1024));
+        }
+      } catch {
+        // 回退 RSS
+      }
+    }
+
     return {
       ok: true,
       rootPid,
       processCount: visited.size,
-      memoryMB: Math.round(totalRssKB / 1024),
+      memoryMB,
     };
   } catch {
     return { ok: false, processCount: 0, memoryMB: 0 };

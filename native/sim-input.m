@@ -19,6 +19,11 @@
 #import <malloc/malloc.h>
 #import <math.h>
 #import <stdatomic.h>
+#import <libproc.h>
+#import <sys/resource.h>
+#import <stdio.h>
+#import <stdlib.h>
+#import <string.h>
 
 #pragma pack(push, 4)
 
@@ -426,6 +431,21 @@ static void processEvent(NSDictionary *evt) {
 }
 
 int main(int argc, const char **argv) {
+    // 极速内核级物理内存统计模式：直接通过 proc_pid_rusage 读取真实 phys_footprint（剔除 dyld 共享缓存重复计数，<3ms 返回）
+    if (argc >= 2 && argv[1] && strcmp(argv[1], "--footprint") == 0) {
+        unsigned long long totalBytes = 0;
+        for (int i = 2; i < argc; i++) {
+            pid_t pid = (pid_t)atoi(argv[i]);
+            if (pid <= 0) continue;
+            struct rusage_info_v4 ri;
+            if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0) {
+                totalBytes += ri.ri_phys_footprint;
+            }
+        }
+        printf("%llu\n", totalBytes);
+        return 0;
+    }
+
     @autoreleasepool {
         if (argc > 1 && argv[1] && argv[1][0]) {
             gTargetUDID = [NSString stringWithUTF8String:argv[1]];

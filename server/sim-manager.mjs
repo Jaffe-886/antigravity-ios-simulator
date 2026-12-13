@@ -617,7 +617,8 @@ export class SimulatorManager {
     try {
       const target = await this.resolveTargetUDID(udid);
       const status = getSlimStatus(target);
-      const stats = await measureSimulatorStats(target);
+      const inputBin = path.join(this.binDir, "sim-input");
+      const stats = await measureSimulatorStats(target, inputBin);
       return { ok: true, ...status, stats };
     } catch {
       return {
@@ -634,7 +635,8 @@ export class SimulatorManager {
   // 一键开启极速瘦身或恢复原厂（原子写入 disabled.plist 并重启生效）
   async setSlimMode({ udid = "", enable = true, exceptCategories = [], reboot = true } = {}) {
     const target = await this.resolveTargetUDID(udid);
-    const beforeStats = await measureSimulatorStats(target);
+    const { inputBin } = await this.ensureBinaries().catch(() => ({ inputBin: path.join(this.binDir, "sim-input") }));
+    const beforeStats = await measureSimulatorStats(target, inputBin);
 
     if (reboot) {
       this.stopCapture();
@@ -664,7 +666,7 @@ export class SimulatorManager {
     }
 
     const status = getSlimStatus(target);
-    const afterStats = await measureSimulatorStats(target);
+    const afterStats = await measureSimulatorStats(target, inputBin);
     return {
       ok: true,
       enable,
