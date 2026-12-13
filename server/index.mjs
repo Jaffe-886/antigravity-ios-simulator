@@ -153,17 +153,25 @@ async function buildViewSnapshot({ autoBoot = false, udid = "" } = {}) {
     }
   }
 
-  // 启动流捕获（如果已有启动设备）
-  if (preflight.isMac && preflight.hasFullXcode) {
-    sim.ensureStreaming().catch(() => {});
+  const hasBooted = devices.some((d) => d.state === "Booted");
+  if (preflight.isMac && preflight.hasFullXcode && hasBooted) {
+    await sim.ensureStreaming().catch(() => {});
+    // 若尚未锚定活跃屏幕设备，最多微等 280ms 让 sim-capture 自动跳过无屏假死设备并锁定健康模拟器
+    if (!sim.streamMeta.deviceUDID) {
+      const deadline = Date.now() + 280;
+      while (!sim.streamMeta.deviceUDID && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+    }
   }
 
   let appearance = "light";
   let slimInfo = null;
-  if (devices.some((d) => d.state === "Booted")) {
+  if (hasBooted) {
+    const activeTarget = udid || sim.targetUDID || sim.streamMeta.deviceUDID;
     [appearance, slimInfo] = await Promise.all([
-      sim.getAppearance().catch(() => "light"),
-      sim.getSlimInfo(udid).catch(() => null),
+      sim.getAppearance(activeTarget).catch(() => "light"),
+      sim.getSlimInfo(activeTarget).catch(() => null),
     ]);
   }
 

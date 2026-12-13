@@ -1122,6 +1122,13 @@ export class SimulatorManager {
               scale: evt.scale || 3,
               error: "",
             };
+            // 若尚未显式指定 targetUDID，自动锚定到真正有画面输出的健康设备并同步给 HID 输入进程
+            if (evt.deviceUDID && !this.targetUDID) {
+              this.targetUDID = evt.deviceUDID;
+              if (this.inputProc && this.inputProc.stdin && !this.inputProc.killed) {
+                this.inputProc.stdin.write(JSON.stringify({ type: "target", udid: evt.deviceUDID }) + "\n");
+              }
+            }
             this._broadcastJson({ type: "meta", data: this.streamMeta });
           } else if (evt.type === "stats") {
             this.streamMeta.fps = evt.fps || 0;
@@ -1226,10 +1233,7 @@ export class SimulatorManager {
   // 触发摇一摇手势 (iOS Simulator 调试菜单常用，如 React Native / Expo Dev Menu)
   async shake(udid) {
     const target = await this.resolveTargetUDID(udid);
-    // 通过 Darwin 通知触发摇一摇
-    await execFileAsync("/usr/bin/xcrun", [
-      "simctl", "spawn", target, "notifyutil", "-p", "com.apple.UIKit.SimulatorShake",
-    ]);
+    await this._simctl(["spawn", target, "notifyutil", "-p", "com.apple.UIKit.SimulatorShake"], { timeout: 5000 });
     return { ok: true };
   }
 
@@ -1237,14 +1241,15 @@ export class SimulatorManager {
   async setAppearance(mode, udid) {
     const target = await this.resolveTargetUDID(udid);
     const val = mode === "dark" ? "dark" : "light";
-    await execFileAsync("/usr/bin/xcrun", ["simctl", "ui", target, "appearance", val]);
+    await this._simctl(["ui", target, "appearance", val], { timeout: 5000 });
     return { ok: true, appearance: val, udid: target };
   }
 
   async getAppearance(udid) {
     const target = await this.resolveTargetUDID(udid);
     try {
-      const { stdout } = await execFileAsync("/usr/bin/xcrun", ["simctl", "ui", target, "appearance"]);
+      // 严格限制 1.5s 超时：防止半启动或假死模拟器阻塞 open_simulator 面板初始化
+      const { stdout } = await this._simctl(["ui", target, "appearance"], { timeout: 1500 });
       return stdout.trim() || "light";
     } catch {
       return "light";
@@ -1308,13 +1313,13 @@ export class SimulatorManager {
   // 模拟 GPS 定位
   async setLocation(lat, lon, udid) {
     const target = await this.resolveTargetUDID(udid);
-    await execFileAsync("/usr/bin/xcrun", ["simctl", "location", target, "set", `${lat},${lon}`]);
+    await this._simctl(["location", target, "set", `${lat},${lon}`], { timeout: 5000 });
     return { ok: true, lat, lon, udid: target };
   }
 
   async clearLocation(udid) {
     const target = await this.resolveTargetUDID(udid);
-    await execFileAsync("/usr/bin/xcrun", ["simctl", "location", target, "clear"]);
+    await this._simctl(["location", target, "clear"], { timeout: 5000 });
     return { ok: true, udid: target };
   }
 
@@ -1322,19 +1327,22 @@ export class SimulatorManager {
   async setStatusBarDemo(enabled, udid) {
     const target = await this.resolveTargetUDID(udid);
     if (enabled) {
-      await execFileAsync("/usr/bin/xcrun", [
-        "simctl", "status_bar", target, "override",
-        "--time", "9:41",
-        "--dataNetwork", "wifi",
-        "--wifiMode", "active",
-        "--wifiBars", "3",
-        "--cellularMode", "active",
-        "--cellularBars", "4",
-        "--batteryState", "charged",
-        "--batteryLevel", "100",
-      ]);
+      await this._simctl(
+        [
+          "status_bar", target, "override",
+          "--time", "9:41",
+          "--dataNetwork", "wifi",
+          "--wifiMode", "active",
+          "--wifiBars", "3",
+          "--cellularMode", "active",
+          "--cellularBars", "4",
+          "--batteryState", "charged",
+          "--batteryLevel", "100",
+        ],
+        { timeout: 5000 }
+      );
     } else {
-      await execFileAsync("/usr/bin/xcrun", ["simctl", "status_bar", target, "clear"]);
+      await this._simctl(["status_bar", target, "clear"], { timeout: 5000 });
     }
     return { ok: true, enabled, udid: target };
   }
@@ -1355,8 +1363,9 @@ export class SimulatorManager {
 
   async copyFromSimulator(udid) {
     const target = await this.resolveTargetUDID(udid);
-    const { stdout } = await execFileAsync("/usr/bin/xcrun", ["simctl", "pbpaste", target], {
+    const { stdout } = await this._simctl(["pbpaste", target], {
       maxBuffer: 2 * 1024 * 1024,
+      timeout: 4000,
     });
     return { ok: true, text: stdout };
   }
@@ -1364,11 +1373,10 @@ export class SimulatorManager {
   // 列出用户已安装 App
   async listApps(udid) {
     const target = await this.resolveTargetUDID(udid);
-    const { stdout } = await execFileAsync(
-      "/usr/bin/xcrun",
-      ["simctl", "listapps", target],
-      { maxBuffer: 10 * 1024 * 1024 }
-    );
+    const { stdout } = await this._simctl(["listapps", target], {
+      maxBuffer: 10 * 1024 * 1024,
+      timeout: 8000,
+    });
     // simctl listapps 输出为 OpenStep plist，利用 plutil 转 JSON
     const jsonText = await new Promise((resolve, reject) => {
       const p = spawn("/usr/bin/plutil", ["-convert", "json", "-o", "-", "--", "-"], {

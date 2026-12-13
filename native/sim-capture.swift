@@ -143,6 +143,7 @@ func defaultDeviceSet(_ ctx: AnyObject) -> AnyObject? {
 func selectBootedDevice(_ deviceSet: AnyObject, preferredUDID: String?) -> NSObject? {
     guard let devices = (deviceSet as AnyObject).value(forKey: "devices") as? NSArray else { return nil }
     var firstBooted: NSObject? = nil
+    var firstWithDisplay: NSObject? = nil
     for d in devices {
         guard let dev = d as? NSObject else { continue }
         let state = (dev.value(forKey: "state") as? NSNumber)?.intValue ?? -1
@@ -156,11 +157,15 @@ func selectBootedDevice(_ deviceSet: AnyObject, preferredUDID: String?) -> NSObj
         if firstBooted == nil {
             firstBooted = dev
         }
+        if firstWithDisplay == nil && findDisplayDescriptor(dev) != nil {
+            firstWithDisplay = dev
+        }
     }
     if let pref = preferredUDID, !pref.isEmpty {
         return nil
     }
-    return firstBooted
+    // 未指定 UDID 时优先选择拥有就绪 IOSurface 屏幕的健康设备，避免误连半启动/无屏设备导致黑屏
+    return firstWithDisplay ?? firstBooted
 }
 
 func deviceScreenScale(_ device: NSObject) -> Double {
