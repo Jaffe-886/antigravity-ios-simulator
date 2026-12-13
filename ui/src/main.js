@@ -927,6 +927,7 @@ function updateSlots() {
 
 function bindPersistentCanvasEvents() {
   let pointerDown = false;
+  let lastPointerMoveTs = 0;
   let dragStart = null;
   let draftEl = null;
   let liveStrokeEl = null;
@@ -1096,7 +1097,13 @@ function bindPersistentCanvasEvents() {
       draftEl.style.height = `${Math.abs(pt.y - dragStart.y) * 100}%`;
       return;
     }
-    if (pointerDown) sendInput({ type: "touch", phase: "move", x: pt.x, y: pt.y });
+    if (pointerDown) {
+      const now = performance.now();
+      if (now - lastPointerMoveTs >= 10) {
+        lastPointerMoveTs = now;
+        sendInput({ type: "touch", phase: "move", x: pt.x, y: pt.y });
+      }
+    }
   };
 
   const finishPointer = (e) => {
@@ -1158,17 +1165,22 @@ function bindPersistentCanvasEvents() {
     let nextX = wheelCurX + remX * alpha;
     let nextY = wheelCurY + remY * alpha;
 
-    // 滑到屏幕边界时优雅抬手并在安全区重新落指续滑，实现无限长列表连续滚动
+    // 滑到屏幕边界时：仅当剩余待滑位移充足 (>=4%) 才重新落指续滑；否则直接优雅抬手交由 iOS 原生惯性滑行，杜绝在停手前原地落指误触点击
     if (nextY < 0.08 || nextY > 0.92 || nextX < 0.06 || nextX > 0.94) {
       const carryX = wheelTargetX - wheelCurX;
       const carryY = wheelTargetY - wheelCurY;
       sendInput({ type: "touch", phase: "up", x: wheelCurX, y: wheelCurY });
-      wheelCurX = wheelSafeX;
-      wheelCurY = wheelSafeY;
-      wheelTargetX = wheelCurX + carryX;
-      wheelTargetY = wheelCurY + carryY;
-      sendInput({ type: "touch", phase: "down", x: wheelCurX, y: wheelCurY });
-      wheelRafId = requestAnimationFrame(tickWheelMove);
+      if (Math.hypot(carryX, carryY) >= 0.04) {
+        wheelCurX = wheelSafeX;
+        wheelCurY = wheelSafeY;
+        wheelTargetX = wheelCurX + carryX;
+        wheelTargetY = wheelCurY + carryY;
+        sendInput({ type: "touch", phase: "down", x: wheelCurX, y: wheelCurY });
+        wheelRafId = requestAnimationFrame(tickWheelMove);
+      } else {
+        wheelActive = false;
+        clearTimeout(wheelEndTimer);
+      }
       return;
     }
 
@@ -1187,11 +1199,11 @@ function bindPersistentCanvasEvents() {
       if (state.annotateMode && state.drawTool !== "interact") return;
       e.preventDefault();
 
-      // 统一标准化像素增量（兼容 DOM_DELTA_PIXEL / DOM_DELTA_LINE / DOM_DELTA_PAGE）
+      // 统一标准化像素增量（过滤触控板手指轻搭 <1.2px 的微弱抖动，避免无意触发轻点）
       const unitScale = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? 260 : 1;
       const rawDx = (e.deltaX || 0) * unitScale;
       const rawDy = (e.deltaY || 0) * unitScale;
-      if (Math.abs(rawDx) < 0.2 && Math.abs(rawDy) < 0.2) return;
+      if (Math.abs(rawDx) < 1.2 && Math.abs(rawDy) < 1.2) return;
 
       const rect = canvasEl.getBoundingClientRect();
       const dispW = Math.max(200, rect.width || 360);

@@ -100,9 +100,15 @@ typedef struct {
 #define ButtonEventTypeDown         0x1
 #define ButtonEventTypeUp           0x2
 
+// NSEventType 对应的 SimulatorKit 触摸阶段常量
+#define IndigoMousePhaseDown        1   // NSEventTypeLeftMouseDown    -> mask 0x3, touch 1 (UITouchPhaseBegan)
+#define IndigoMousePhaseUp          2   // NSEventTypeLeftMouseUp      -> mask 0x3, touch 0 (UITouchPhaseEnded)
+#define IndigoMousePhaseDragged     6   // NSEventTypeLeftMouseDragged -> mask 0x4, touch 1 (UITouchPhaseMoved)
+
 typedef IndigoMessage *(*IndigoButtonFn)(int keyCode, int op, int target);
 typedef IndigoMessage *(*IndigoKeyboardFn)(uint32_t usageCode, int op);
-typedef IndigoMessage *(*IndigoMouseFn)(CGPoint *point0, CGPoint *point1, int target, int eventType, BOOL extra);
+// SimulatorKit 真实 ABI 签名：screenSize 通过浮点寄存器 d0/d1 (ARM64) 或 xmm0/xmm1 (x86_64) 传入，直接生成完整双 Payload 消息
+typedef IndigoMessage *(*IndigoMouseFn)(CGPoint *point0, CGPoint *point1, CGSize screenSize, int target, int eventType, int extra);
 
 static inline double clamp01(double v) {
     if (isnan(v) || isinf(v)) return 0.5;
@@ -280,36 +286,69 @@ static void sendIndigo(IndigoMessage *msg) {
     sendFn(gHidClient, sel, msg, YES, gSendQueue, cb);
 }
 
-static void sendTouch(double rawX, double rawY, BOOL down) {
-    if (!gMouseFn) return;
+static BOOL gTouchIsDown = NO;
+static BOOL gTouchHasMoved = NO;
+static CGPoint gTouchDownPt = {0.5, 0.5};
+static CGPoint gTouchLastPt = {0.5, 0.5};
+
+// 构造官方原装双 Payload 触摸消息；forceMove=YES 时绕过 SimulatorKit 内部 16ms 节流器强制生成 mask=0x4 的 UITouchPhaseMoved 消息
+static IndigoMessage *buildTouchMessage(double xRatio, double yRatio, int mousePhase, BOOL forceMove) {
+    if (!gMouseFn) return NULL;
+    CGPoint pt = CGPointMake(xRatio, yRatio);
+    CGSize unitSize = CGSizeMake(1.0, 1.0);
+    IndigoMessage *msg = gMouseFn(&pt, NULL, unitSize, 0x32, mousePhase, 0);
+    if (!msg && mousePhase == IndigoMousePhaseDragged && forceMove) {
+        // 当快划 (<16ms) 被 SimulatorKit 内部节流返回 NULL 时，以 Down 模板克隆并将两个 Payload 的 digitizer mask 精确改为 0x4 (Position Moved)
+        msg = gMouseFn(&pt, NULL, unitSize, 0x32, IndigoMousePhaseDown, 0);
+        if (msg) {
+            unsigned char *raw = (unsigned char *)msg;
+            *(unsigned int *)(raw + 0x38) = 0x4;
+            *(unsigned int *)(raw + 0xd8) = 0x4;
+        }
+    }
+    return msg;
+}
+
+static void sendTouchPhase(double rawX, double rawY, int mousePhase, BOOL forceMove) {
     double xRatio = clamp01(rawX);
     double yRatio = clamp01(rawY);
-    CGPoint pt = CGPointMake(xRatio, yRatio);
-    int evtType = down ? ButtonEventTypeDown : ButtonEventTypeUp;
-    IndigoMessage *seed = gMouseFn(&pt, NULL, 0x32, evtType, NO);
-    if (!seed) return;
 
-    size_t messageSize = sizeof(IndigoMessage) + sizeof(IndigoPayload);
-    size_t stride = sizeof(IndigoPayload);
-    IndigoMessage *msg = calloc(1, messageSize);
-    msg->innerSize = (unsigned int)sizeof(IndigoPayload);
-    msg->eventType = IndigoEventTypeTouch;
-    msg->payload.field1 = 0x0000000b;
-    msg->payload.timestamp = mach_absolute_time();
+    if (mousePhase == IndigoMousePhaseDown) {
+        gTouchIsDown = YES;
+        gTouchHasMoved = NO;
+        gTouchDownPt = CGPointMake(xRatio, yRatio);
+        gTouchLastPt = gTouchDownPt;
+        IndigoMessage *msg = buildTouchMessage(xRatio, yRatio, IndigoMousePhaseDown, NO);
+        if (msg) sendIndigo(msg);
+        return;
+    }
 
-    memcpy(&msg->payload.event.touch, &seed->payload.event.touch, sizeof(IndigoTouch));
-    msg->payload.event.touch.xRatio = xRatio;
-    msg->payload.event.touch.yRatio = yRatio;
+    if (mousePhase == IndigoMousePhaseDragged) {
+        gTouchLastPt = CGPointMake(xRatio, yRatio);
+        // 首帧跨越阈值的拖动强制立即发出 mask=0x4 (Moved)，0 延迟进入滚动状态并取消按钮点击高亮
+        BOOL firstSignificantMove = (!gTouchHasMoved && hypot(xRatio - gTouchDownPt.x, yRatio - gTouchDownPt.y) > 0.008);
+        IndigoMessage *msg = buildTouchMessage(xRatio, yRatio, IndigoMousePhaseDragged, forceMove || firstSignificantMove);
+        if (msg) {
+            gTouchHasMoved = YES;
+            sendIndigo(msg);
+        }
+        return;
+    }
 
-    void *first = &msg->payload;
-    void *second = (void *)((uintptr_t)first + stride);
-    memcpy(second, first, stride);
-    IndigoPayload *secondP = (IndigoPayload *)second;
-    secondP->event.touch.field1 = 0x00000001;
-    secondP->event.touch.field2 = 0x00000002;
-
-    free(seed);
-    sendIndigo(msg);
+    // IndigoMousePhaseUp：若按下与抬起之间存在明显位移 (>1.2%) 但此前快划被 16ms 节流未发出过 Move，先强制补一帧 Move 再抬手，彻底防止快划退化为点击
+    double dx = xRatio - gTouchDownPt.x;
+    double dy = yRatio - gTouchDownPt.y;
+    if (gTouchIsDown && !gTouchHasMoved && hypot(dx, dy) > 0.012) {
+        IndigoMessage *moveMsg = buildTouchMessage(xRatio, yRatio, IndigoMousePhaseDragged, YES);
+        if (moveMsg) {
+            sendIndigo(moveMsg);
+            usleep(8000);
+        }
+    }
+    gTouchIsDown = NO;
+    gTouchHasMoved = NO;
+    IndigoMessage *upMsg = buildTouchMessage(xRatio, yRatio, IndigoMousePhaseUp, NO);
+    if (upMsg) sendIndigo(upMsg);
 }
 
 static void sendButton(NSString *name, BOOL down) {
@@ -353,23 +392,22 @@ static void sendKeyTap(uint32_t usage, NSArray *modifiers) {
 static void sendSwipe(double rawX1, double rawY1, double rawX2, double rawY2, int durationMs, int steps) {
     double x1 = clamp01(rawX1), y1 = clamp01(rawY1);
     double x2 = clamp01(rawX2), y2 = clamp01(rawY2);
-    if (steps < 2) steps = 2;
+    if (steps < 3) steps = 3;
     if (steps > 60) steps = 60;
-    if (durationMs < 50) durationMs = 50;
+    if (durationMs < 60) durationMs = 60;
     if (durationMs > 3000) durationMs = 3000;
     useconds_t stepDelay = (useconds_t)((durationMs * 1000) / steps);
-    sendTouch(x1, y1, YES);
+    sendTouchPhase(x1, y1, IndigoMousePhaseDown, NO);
     for (int i = 1; i <= steps; i++) {
         double linearT = (double)i / (double)steps;
-        // 自然手指缓出曲线：起步干脆跨越拖拽阈值，收尾保留速度触发惯性
         double t = 1.0 - pow(1.0 - linearT, 1.65);
         double cx = x1 + (x2 - x1) * t;
         double cy = y1 + (y2 - y1) * t;
         usleep(stepDelay);
-        sendTouch(cx, cy, YES);
+        sendTouchPhase(cx, cy, IndigoMousePhaseDragged, YES);
     }
     usleep(12000);
-    sendTouch(x2, y2, NO);
+    sendTouchPhase(x2, y2, IndigoMousePhaseUp, NO);
 }
 
 static void processEvent(NSDictionary *evt) {
@@ -390,14 +428,17 @@ static void processEvent(NSDictionary *evt) {
         NSString *phase = evt[@"phase"] ?: @"down";
         double x = [evt[@"x"] doubleValue];
         double y = [evt[@"y"] doubleValue];
-        sendTouch(x, y, ![phase isEqualToString:@"up"]);
+        int mousePhase = IndigoMousePhaseDown;
+        if ([phase isEqualToString:@"move"]) mousePhase = IndigoMousePhaseDragged;
+        else if ([phase isEqualToString:@"up"]) mousePhase = IndigoMousePhaseUp;
+        sendTouchPhase(x, y, mousePhase, NO);
     } else if ([type isEqualToString:@"tap"]) {
         double x = [evt[@"x"] doubleValue];
         double y = [evt[@"y"] doubleValue];
         int hold = (int)([evt[@"hold"] doubleValue] ?: 70);
-        sendTouch(x, y, YES);
+        sendTouchPhase(x, y, IndigoMousePhaseDown, NO);
         usleep((useconds_t)(hold * 1000));
-        sendTouch(x, y, NO);
+        sendTouchPhase(x, y, IndigoMousePhaseUp, NO);
     } else if ([type isEqualToString:@"swipe"]) {
         double x1 = [evt[@"x1"] doubleValue];
         double y1 = [evt[@"y1"] doubleValue];

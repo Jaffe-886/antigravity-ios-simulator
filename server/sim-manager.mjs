@@ -167,10 +167,11 @@ export class SimulatorManager {
         ws.send(this.latestFrame, { binary: true });
       }
 
-      // 确保捕获进程已启动
+      // 确保捕获进程与 HID 输入进程提前预热就绪（消除首次触控/滑动冷启动积压延迟）
       this.ensureStreaming().catch((err) => {
         this._sendJsonToClient(ws, { type: "error", message: String(err?.message || err) });
       });
+      this.ensureInput().catch(() => {});
 
       ws.on("message", async (raw) => {
         try {
