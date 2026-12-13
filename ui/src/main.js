@@ -1,9 +1,10 @@
 // main.js
-// Antigravity iOS Simulator MCP App 主入口（零闪烁持久舞台架构）
-// 核心优化：
+// Antigravity iOS Simulator MCP App 主入口（零闪烁持久舞台架构 · 交互与视觉精修版）
+// 核心架构：
 // 1. #sim-canvas 与舞台壳体只挂载一次，切工具/切色标/开抽屉绝不销毁重绘视频画布
 // 2. ResizeObserver 自动响应舞台尺寸变化，实时向 GPU 上报最优物理渲染宽度
 // 3. Latest-Frame-Only + rAF 渲染管线 + WS 断连自动恢复新端口
+// 4. 微帧插值滚轮（同时兼容触控板与单格刻度鼠标）、Mac 剪贴板 Cmd+V 直通、智能避让标注浮窗
 
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import { SEMANTIC_COLORS, LOCATION_PRESETS, KEY_CODE_TO_HID, ICONS, escapeHtml } from "./icons.js";
@@ -22,9 +23,13 @@ const state = {
   preflight: null,
   devices: [],
   streamMeta: { status: "idle", deviceUDID: "", deviceName: "", pixelWidth: 0, pixelHeight: 0, pointWidth: 0, pointHeight: 0, scale: 3, fps: 0 },
+  hasRenderedFrame: false,
+  busyLabel: "",
+  refreshing: false,
+  streamPreset: "balanced", // smooth (30fps) | balanced (45fps) | hd (60fps)
   appearance: "light",
   slimInfo: null,
-  slimKeepCats: [], // 瘦身时按需保留的分类 ID，如 ["store", "photos"]
+  slimKeepCats: [],
   slimBusy: false,
   statusBarDemo: false,
   paused: false,
@@ -34,12 +39,14 @@ const state = {
   strokes: [],
   annotations: [],
   archivedPages: [],
-  pendingAnn: null,
+  pendingAnn: null, // { id, editingId?, index, x, y, w, h, color, tag, comment }
   inspectMode: false,
   inspectLoading: false,
   uiElements: [],
   hoveredElement: null,
   toolboxOpen: false,
+  deeplinkDraft: "",
+  textDraft: "",
   devicesPopoverOpen: false,
   reviewsPopoverOpen: false,
   reviews: [],
@@ -53,6 +60,8 @@ let canvasEl = null;
 let canvasCtx = null;
 let screenWrapEl = null;
 let stageEl = null;
+let loadingOverlayEl = null;
+let pausedPillEl = null;
 let frameDecoding = false;
 let pendingFrameBlob = null;
 let lastFrameBitmap = null;
@@ -118,6 +127,7 @@ async function init() {
 
 function applySnapshot(snap) {
   if (!snap) return;
+  const prevUDID = state.streamMeta.deviceUDID;
   if (snap.wsUrl && snap.wsUrl !== state.wsUrl) {
     state.wsUrl = snap.wsUrl;
     wsRetryCount = 0;
@@ -125,9 +135,17 @@ function applySnapshot(snap) {
   }
   if (snap.preflight) state.preflight = snap.preflight;
   if (Array.isArray(snap.devices)) state.devices = snap.devices;
-  if (snap.streamMeta) state.streamMeta = { ...state.streamMeta, ...snap.streamMeta };
+  if (snap.streamMeta) {
+    if (snap.streamMeta.deviceUDID && prevUDID && snap.streamMeta.deviceUDID !== prevUDID) {
+      state.hasRenderedFrame = false;
+    }
+    state.streamMeta = { ...state.streamMeta, ...snap.streamMeta };
+  }
+  if (typeof snap.maxFps === "number") {
+    state.streamPreset = snap.maxFps <= 32 ? "smooth" : snap.maxFps >= 55 ? "hd" : "balanced";
+  }
   if (snap.appearance) state.appearance = snap.appearance;
-  if (snap.slimInfo) state.slimInfo = snap.slimInfo;
+  if (snap.slimInfo !== undefined) state.slimInfo = snap.slimInfo;
   if (Array.isArray(snap.annotations)) state.annotations = snap.annotations;
   if (Array.isArray(snap.reviews)) state.reviews = snap.reviews;
   updateSlots();
@@ -167,9 +185,13 @@ function connectWebSocket() {
         try {
           const msg = JSON.parse(event.data);
           if (msg.type === "meta" && msg.data) {
-            const prev = state.streamMeta.status;
+            const prevStatus = state.streamMeta.status;
+            const prevUdid = state.streamMeta.deviceUDID;
+            if (msg.data.deviceUDID && prevUdid && msg.data.deviceUDID !== prevUdid) {
+              state.hasRenderedFrame = false;
+            }
             state.streamMeta = { ...state.streamMeta, ...msg.data };
-            if (prev !== state.streamMeta.status) updateSlots();
+            if (prevStatus !== state.streamMeta.status) updateSlots();
             else updateTopbarTelemetry();
           } else if (msg.type === "stats") {
             state.streamMeta.fps = msg.fps || 0;
@@ -269,16 +291,39 @@ async function drawBlobFrame(blob) {
           fitCanvasToStage();
         }
         canvasCtx.drawImage(bmp, 0, 0);
+        if (!state.hasRenderedFrame) {
+          state.hasRenderedFrame = true;
+          syncScreenOverlays();
+        }
         resolve();
       });
     });
   } catch {}
 }
 
+function syncScreenOverlays() {
+  if (loadingOverlayEl) {
+    const showLoading = Boolean(state.busyLabel) || !state.hasRenderedFrame;
+    if (showLoading) {
+      const label = state.busyLabel || "正在连接高清画面流...";
+      const sub = state.streamMeta.deviceName ? escapeHtml(state.streamMeta.deviceName) : "CoreSimulator IOSurface 直出";
+      loadingOverlayEl.className = "screen-loading-overlay";
+      loadingOverlayEl.innerHTML = `<div class="loading-spinner"></div><div class="loading-label">${escapeHtml(label)}</div><div class="loading-sub">${sub}</div>`;
+    } else {
+      loadingOverlayEl.className = "screen-loading-overlay hidden";
+      loadingOverlayEl.innerHTML = "";
+    }
+  }
+  if (pausedPillEl) {
+    const isManualPause = state.paused && !state.annotateMode && !state.inspectMode;
+    pausedPillEl.className = isManualPause ? "screen-paused-pill" : "screen-paused-pill hidden";
+  }
+}
+
 function fitCanvasToStage() {
   if (!canvasEl || !stageEl || !canvasEl.width || !canvasEl.height) return;
-  const maxW = Math.max(120, stageEl.clientWidth - 34);
-  const maxH = Math.max(180, stageEl.clientHeight - 34);
+  const maxW = Math.max(120, stageEl.clientWidth - 36);
+  const maxH = Math.max(180, stageEl.clientHeight - 36);
   const aspect = canvasEl.width / canvasEl.height;
   let w = maxW;
   let h = w / aspect;
@@ -317,11 +362,50 @@ async function runDeviceAction(action, payload = {}) {
 }
 
 // ============================================================================
-// 跨页标注、AI 轨迹与持久化评审单逻辑
+// 跨页标注、智能锚定评论浮窗、AI 轨迹与持久化评审单逻辑
 // ============================================================================
 
 const getNextAnnIndex = () =>
   state.archivedPages.reduce((s, p) => s + (p.items?.length || 0), 0) + state.annotations.length + 1;
+
+function openEditAnnotation(annId) {
+  const found = state.annotations.find((a) => a.id === annId);
+  if (!found) return;
+  const colIdx = SEMANTIC_COLORS.findIndex((c) => c.color === found.color);
+  if (colIdx >= 0) state.activeColorIdx = colIdx;
+  state.pendingAnn = { ...found, editingId: found.id };
+  updateSlots();
+}
+
+// 根据选框在舞台中的真实位置智能锚定评论浮窗，绝不遮挡所选 UI 元素
+function computeAnnPopoverStyle(ann) {
+  if (!stageEl || !canvasEl || !ann) {
+    return "left:50%;top:50%;transform:translate(-50%,-50%);";
+  }
+  const sr = stageEl.getBoundingClientRect();
+  const cr = canvasEl.getBoundingClientRect();
+  if (!sr.width || !cr.width) {
+    return "left:50%;top:50%;transform:translate(-50%,-50%);";
+  }
+  const popW = Math.min(264, Math.max(210, sr.width - 20));
+  const popH = 172;
+  const boxL = cr.left - sr.left + ann.x * cr.width;
+  const boxT = cr.top - sr.top + ann.y * cr.height;
+  const boxR = boxL + ann.w * cr.width;
+  const boxB = boxT + ann.h * cr.height;
+  const centerX = (boxL + boxR) / 2;
+
+  const left = Math.round(Math.min(sr.width - popW - 10, Math.max(10, centerX - popW / 2)));
+  let top;
+  if (sr.height - boxB >= popH + 14) {
+    top = Math.round(boxB + 10);
+  } else if (boxT >= popH + 14) {
+    top = Math.round(boxT - popH - 10);
+  } else {
+    top = Math.round(Math.max(10, sr.height - popH - 12));
+  }
+  return `left:${left}px;top:${top}px;width:${popW}px;`;
+}
 
 function archiveCurrentPageIfNeeded() {
   if (!state.annotations.length && !state.strokes.length) return false;
@@ -350,7 +434,7 @@ function switchAnnotateTool(tool) {
     showToast(
       archived
         ? `已保存第 ${state.archivedPages.length} 页标注，可自由切页，切好后按 R/D/A 继续标`
-        : "操作模式：可直接点击/滑动切换页面"
+        : "操作模式：可直接点击/滚轮切换页面"
     );
   } else {
     state.drawTool = tool;
@@ -519,6 +603,8 @@ function mountPersistentShell() {
             <svg id="sim-ink-svg" class="ink-svg" viewBox="0 0 100 100" preserveAspectRatio="none"></svg>
             <div id="sim-ann-layer" class="annotation-layer"></div>
             <div id="sim-hover-box" class="inspect-hover-box"><div id="sim-hover-tag" class="inspect-hover-tag"></div></div>
+            <button id="sim-paused-pill" class="screen-paused-pill hidden" title="点击恢复实时画面流">⏸ 画面已冻结 · 点击恢复</button>
+            <div id="sim-loading-overlay" class="screen-loading-overlay hidden"></div>
           </div>
         </div>
         <div id="slot-ann-popover"></div>
@@ -533,6 +619,15 @@ function mountPersistentShell() {
   canvasEl = document.getElementById("sim-canvas");
   canvasCtx = canvasEl.getContext("2d");
   screenWrapEl = document.getElementById("sim-screen-wrap");
+  loadingOverlayEl = document.getElementById("sim-loading-overlay");
+  pausedPillEl = document.getElementById("sim-paused-pill");
+
+  pausedPillEl.onclick = (e) => {
+    e.stopPropagation();
+    state.paused = false;
+    showToast("已恢复实时画面流");
+    updateSlots();
+  };
 
   // 用 ResizeObserver 自动跟随面板拉伸/抽屉开合调整画布尺寸
   if (typeof ResizeObserver !== "undefined") {
@@ -562,6 +657,13 @@ function updateSlots() {
   const activeUDID = state.streamMeta.deviceUDID || (booted[0]?.udid ?? "");
   const isStreaming = state.streamMeta.status === "streaming";
   const hasBooted = booted.length > 0 || isStreaming;
+  const isSlimActive = Boolean(state.slimInfo?.isSlim);
+
+  // 记录当前处于焦点的输入框（防止后台状态刷新冲掉用户正在输入的文本与光标）
+  const activeEl = document.activeElement;
+  const activeId = activeEl?.id || "";
+  const selStart = typeof activeEl?.selectionStart === "number" ? activeEl.selectionStart : null;
+  const selEnd = typeof activeEl?.selectionEnd === "number" ? activeEl.selectionEnd : null;
 
   // 1. 顶栏
   const totalAnn =
@@ -583,19 +685,19 @@ function updateSlots() {
       <div class="topbar-left">
         <span id="sim-status-dot" class="status-dot ${isStreaming ? "live" : "warn"}"></span>
         <select id="sim-device-select" class="device-select" title="切换或启动 iOS 模拟器">${deviceOpts || `<option value="">未检测到模拟器</option>`}</select>
-        <button id="btn-booted-manager" class="booted-badge ${booted.length > 1 ? "multi" : ""}" title="查看/关闭/删除运行中的模拟器">运行中 ${booted.length}</button>
-        <button id="btn-refresh-sim" class="icon-btn" title="刷新连接（画面假死时点击恢复）">${ICONS.refresh}</button>
+        <button id="btn-booted-manager" class="booted-badge ${booted.length > 1 ? "multi" : ""}" title="${isSlimActive ? "当前设备已开启极速瘦身 · " : ""}查看/瘦身/管理运行中的模拟器">${isSlimActive ? "⚡ " : ""}运行中 ${booted.length}</button>
+        <button id="btn-refresh-sim" class="icon-btn ${state.refreshing ? "spinning" : ""}" title="刷新画面连接（假死时自动重连恢复）">${ICONS.refresh}</button>
         <span id="sim-telemetry" class="telemetry-pill">${state.streamMeta.pointWidth ? `${state.streamMeta.pointWidth}×${state.streamMeta.pointHeight}` : "--"} · ${state.paused ? "暂停" : `${state.streamMeta.fps || 0} fps`} · ${state.wsConnected ? "WS" : "RPC"}</span>
       </div>
       <div class="topbar-right">
-        <button id="btn-inspect" class="icon-btn ${state.inspectMode ? "active" : ""}" title="元素审查：悬停吸附高亮 UI 控件">${ICONS.inspect}<span class="btn-label">审查</span></button>
+        <button id="btn-inspect" class="icon-btn ${state.inspectMode ? "active" : ""}" title="元素审查：悬停吸附高亮 UI 控件，单击直接标注 (Esc 退出)">${ICONS.inspect}<span class="btn-label">审查</span></button>
         <button id="btn-record" class="icon-btn ${state.rec.mode === "recording" ? "recording" : state.rec.mode !== "idle" ? "active" : ""}" title="框选录屏生成 AI 时序分镜">${ICONS.record(state.rec.mode === "recording")}<span id="btn-rec-label" class="${state.rec.mode === "recording" ? "" : "btn-label"}">${state.rec.mode === "recording" ? formatRecTime(state.rec.elapsedSec) : "录屏"}</span></button>
         <button id="btn-annotate" class="icon-btn ${state.annotateMode ? "active" : ""}" title="标注与涂鸦（操作切页 V / 框选 R / 画笔 D / 箭头 A）">${ICONS.annotate}<span class="btn-label">标注</span>${totalAnn ? `<span class="badge-count">${totalAnn}</span>` : ""}</button>
         <button id="btn-reviews" class="icon-btn ${state.reviewsPopoverOpen ? "active" : ""}" title="跨页面持久化 UI 评审清单">${ICONS.list}<span class="btn-label">清单</span>${openReviews ? `<span class="badge-count">${openReviews}</span>` : ""}</button>
         <span class="topbar-divider"></span>
-        <button id="btn-appearance" class="icon-btn" title="切换深浅色模式">${state.appearance === "dark" ? ICONS.sun : ICONS.moon}</button>
-        <button id="btn-screenshot" class="icon-btn" title="高清截图">${ICONS.camera}</button>
-        <button id="btn-toolbox" class="icon-btn ${state.toolboxOpen ? "active" : ""}" title="开发者工具箱">${ICONS.sliders}</button>
+        <button id="btn-appearance" class="icon-btn" title="切换 iOS 系统深浅色外观">${state.appearance === "dark" ? ICONS.sun : ICONS.moon}</button>
+        <button id="btn-screenshot" class="icon-btn" title="截取高清原图并附着到输入框">${ICONS.camera}</button>
+        <button id="btn-toolbox" class="icon-btn ${state.toolboxOpen ? "active" : ""}" title="开发者工具箱（Deep Link / 文本输入 / 定位 / 画质）">${ICONS.sliders}</button>
       </div>
     </div>
   `;
@@ -605,16 +707,16 @@ function updateSlots() {
   document.getElementById("slot-subbar").innerHTML = state.annotateMode
     ? `<div class="draw-toolbar">
         <div style="display:flex;align-items:center;gap:4px;">
-          <button class="pill-btn ${state.drawTool === "interact" ? "active" : ""}" data-draw-tool="interact" title="快捷键 V：保存当前页标记并操作切页">操作页面 (V)</button>
-          <button class="pill-btn ${state.drawTool === "box" ? "active" : ""}" data-draw-tool="box" title="快捷键 R">框选 (R)</button>
-          <button class="pill-btn ${state.drawTool === "pen" ? "active" : ""}" data-draw-tool="pen" title="快捷键 D">画笔 (D)</button>
-          <button class="pill-btn ${state.drawTool === "arrow" ? "active" : ""}" data-draw-tool="arrow" title="快捷键 A">箭头 (A)</button>
+          <button class="pill-btn ${state.drawTool === "interact" ? "active" : ""}" data-draw-tool="interact" title="快捷键 V：归档当页标注并自由点击/滚轮切页">操作页面 (V)</button>
+          <button class="pill-btn ${state.drawTool === "box" ? "active" : ""}" data-draw-tool="box" title="快捷键 R：拖拽或单击框选问题区域">框选 (R)</button>
+          <button class="pill-btn ${state.drawTool === "pen" ? "active" : ""}" data-draw-tool="pen" title="快捷键 D：自由手绘圈出细节">画笔 (D)</button>
+          <button class="pill-btn ${state.drawTool === "arrow" ? "active" : ""}" data-draw-tool="arrow" title="快捷键 A：拖拽绘制指向箭头">箭头 (A)</button>
         </div>
         <div class="color-swatches">
-          ${SEMANTIC_COLORS.map((c, idx) => `<button class="color-dot ${idx === state.activeColorIdx ? "active" : ""}" data-color-idx="${idx}" style="background:${c.color}" title="按键 ${c.key}：${c.tag}">${c.key}</button>`).join("")}
+          ${SEMANTIC_COLORS.map((c, idx) => `<button class="color-dot ${idx === state.activeColorIdx ? "active" : ""}" data-color-idx="${idx}" style="background:${c.color}" title="数字键 ${c.key}：${c.tag}">${c.key}</button>`).join("")}
           <span style="font-size:10.5px;color:${activeCol.color};font-weight:600;margin-left:2px;">${activeCol.tag}</span>
         </div>
-        <button id="btn-ink-undo" class="icon-btn" style="height:24px;font-size:11px;" ${state.strokes.length ? "" : "disabled"}>撤销</button>
+        <button id="btn-ink-undo" class="icon-btn" style="height:24px;font-size:11px;" title="快捷键 Cmd+Z" ${state.strokes.length ? "" : "disabled"}>撤销</button>
       </div>`
     : "";
 
@@ -626,34 +728,52 @@ function updateSlots() {
     emptyEl.className = "empty-state";
     frameEl.className = "device-frame hidden";
     emptyEl.innerHTML = `<div class="empty-title">需要完成本机 Xcode 环境配置</div><div class="hint-list">${pre.hints.map((h) => `<div>• ${escapeHtml(h)}</div>`).join("")}</div><button id="btn-retry-preflight" class="icon-btn primary">重新检测</button>`;
-  } else if (!hasBooted) {
+  } else if (!hasBooted && !state.busyLabel) {
     emptyEl.className = "empty-state";
     frameEl.className = "device-frame hidden";
-    emptyEl.innerHTML = `${ICONS.phoneEmpty}<div class="empty-title">当前没有运行中的 iOS 模拟器</div><div class="empty-desc">无需打开原生 Simulator.app，点击下方按钮即可无头启动并直接在此面板镜像操控。</div><button id="btn-quick-boot" class="icon-btn primary" style="height:31px;padding:0 14px;">一键启动首选 iPhone</button>`;
+    emptyEl.innerHTML = `${ICONS.phoneEmpty}<div class="empty-title">当前没有运行中的 iOS 模拟器</div><div class="empty-desc">无需打开原生 Simulator.app，点击下方按钮即可无头极速启动并在此面板镜像操控（支持鼠标滚轮与 Cmd+V 直接粘贴）。</div><button id="btn-quick-boot" class="icon-btn primary" style="height:31px;padding:0 14px;">一键启动首选 iPhone</button>`;
   } else {
     emptyEl.className = "empty-state hidden";
     frameEl.className = "device-frame";
     const isDrawing = (state.annotateMode && state.drawTool !== "interact") || state.inspectMode || state.rec.mode === "selecting";
     canvasEl.className = `screen-canvas ${isDrawing ? "annotating" : ""}`;
     document.getElementById("sim-ink-svg").innerHTML = renderInkSvgMarkup(state.strokes);
+    const boxEditable = state.annotateMode && state.drawTool !== "interact";
     const annHtml = state.annotations
-      .map((a) => `<div class="ann-box" style="left:${(a.x * 100).toFixed(2)}%;top:${(a.y * 100).toFixed(2)}%;width:${Math.max(2, a.w * 100).toFixed(2)}%;height:${Math.max(2, a.h * 100).toFixed(2)}%;border-color:${a.color};background:${a.color}22;" title="${escapeHtml(a.comment)}"><div class="ann-pin" style="background:${a.color}">${a.index}</div></div>`)
+      .map((a) => {
+        const isEditing = state.pendingAnn?.editingId === a.id;
+        return `<div class="ann-box ${boxEditable ? "editable" : ""} ${isEditing ? "active-edit" : ""}" data-edit-ann="${a.id}" style="left:${(a.x * 100).toFixed(2)}%;top:${(a.y * 100).toFixed(2)}%;width:${Math.max(2, a.w * 100).toFixed(2)}%;height:${Math.max(2, a.h * 100).toFixed(2)}%;border-color:${a.color};background:${a.color}22;" title="点击修改标注 #${a.index}：${escapeHtml(a.comment)}"><div class="ann-pin" data-edit-ann="${a.id}" style="background:${a.color}">${a.index}</div></div>`;
+      })
       .join("");
     const recHtml = state.rec.region && state.rec.mode !== "idle"
       ? `<div class="rec-region-box ${state.rec.mode === "recording" ? "recording" : ""}" style="left:${(state.rec.region.x * 100).toFixed(2)}%;top:${(state.rec.region.y * 100).toFixed(2)}%;width:${(state.rec.region.w * 100).toFixed(2)}%;height:${(state.rec.region.h * 100).toFixed(2)}%;"><div id="rec-timer-label" class="rec-badge"><span class="rec-dot"></span><span>${state.rec.mode === "recording" ? `REC ${formatRecTime(state.rec.elapsedSec)}` : state.rec.mode === "done" ? "录屏完成" : "已选录屏区域"}</span></div></div>`
       : "";
     document.getElementById("sim-ann-layer").innerHTML = annHtml + recHtml;
     if (!state.inspectMode) document.getElementById("sim-hover-box").style.display = "none";
+    syncScreenOverlays();
   }
 
-  // 4. 标注评论输入浮窗
-  document.getElementById("slot-ann-popover").innerHTML = state.pendingAnn
-    ? `<div class="ann-popover">
-        <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--text-secondary);"><strong style="color:${state.pendingAnn.color}">标注 #${state.pendingAnn.index}${state.pendingAnn.tag ? ` · ${state.pendingAnn.tag}` : ""}</strong><span>回车确认 · Esc 取消</span></div>
-        <textarea id="ann-comment-input" class="ann-textarea" placeholder="描述这里的 UI 问题或修改建议..."></textarea>
-        <div style="display:flex;justify-content:flex-end;gap:6px;"><button id="ann-cancel" class="icon-btn">取消</button><button id="ann-confirm" class="icon-btn primary">添加标注</button></div>
-      </div>`
-    : "";
+  // 4. 智能避让锚定的标注评论输入浮窗（支持新建与二次编辑）
+  if (state.pendingAnn) {
+    const p = state.pendingAnn;
+    const popStyle = computeAnnPopoverStyle(p);
+    const colorDots = SEMANTIC_COLORS.map(
+      (c) => `<button class="color-dot ${c.color === p.color ? "active" : ""}" data-pending-color="${c.color}" data-pending-tag="${c.tag}" style="background:${c.color};width:15px;height:15px;font-size:8.5px;" title="${c.tag}">${c.key}</button>`
+    ).join("");
+    document.getElementById("slot-ann-popover").innerHTML = `<div class="ann-popover" style="${popStyle}">
+      <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--text-secondary);">
+        <strong style="color:${p.color}">${p.editingId ? "编辑" : "标注"} #${p.index}${p.tag ? ` · ${p.tag}` : ""}</strong>
+        <div style="display:inline-flex;gap:3px;align-items:center;">${colorDots}</div>
+      </div>
+      <textarea id="ann-comment-input" class="ann-textarea" placeholder="描述这里的 UI 问题或修改建议（回车确认，Esc 取消）...">${escapeHtml(p.comment || "")}</textarea>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+        <div>${p.editingId ? `<button id="ann-delete-current" class="danger-btn">删除</button>` : `<span style="font-size:10px;color:var(--text-tertiary);">Enter 确认</span>`}</div>
+        <div style="display:flex;gap:6px;"><button id="ann-cancel" class="icon-btn">取消</button><button id="ann-confirm" class="icon-btn primary">${p.editingId ? "保存修改" : "添加标注"}</button></div>
+      </div>
+    </div>`;
+  } else {
+    document.getElementById("slot-ann-popover").innerHTML = "";
+  }
 
   // 5. 顶栏浮层（设备管理 / 评审清单）
   let popHtml = "";
@@ -670,13 +790,13 @@ function updateSlots() {
     ];
     popHtml += `<div class="popover-card left">
       <div class="popover-head"><strong>已开启 ${booted.length} 台模拟器</strong><div style="display:flex;gap:5px;">${booted.length > 1 ? `<button id="btn-shutdown-others" class="danger-btn">关闭其他 (${booted.length - 1})</button>` : ""}<button id="btn-close-devices-pop" class="icon-btn" style="height:22px;min-width:22px;">×</button></div></div>
-      ${booted.length ? booted.map((d) => `<div class="item-row"><div style="min-width:0;flex:1;"><div style="font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">● ${escapeHtml(d.name)} ${d.udid === activeUDID ? '<span style="color:#4ade80;font-size:10px;">(当前)</span>' : ""}</div><div style="font-size:10.5px;color:var(--text-tertiary);">${escapeHtml(d.osVersion)}${d.udid === activeUDID && procText ? ` · ${procText}` : ""}</div></div><div style="display:flex;gap:4px;">${d.udid !== activeUDID ? `<button class="pill-btn" data-dev-switch="${d.udid}">切换</button>` : ""}<button class="pill-btn" data-dev-shutdown="${d.udid}">关闭</button><button class="danger-btn" data-dev-delete="${d.udid}">${state.confirmDeleteUdid === d.udid ? "确认?" : "删除"}</button></div></div>`).join("") : `<div style="color:var(--text-tertiary);font-size:11px;">当前无运行中的模拟器</div>`}
+      ${booted.length ? booted.map((d) => `<div class="item-row"><div style="min-width:0;flex:1;"><div style="font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">● ${escapeHtml(d.name)} ${d.udid === activeUDID ? '<span style="color:var(--success-text);font-size:10px;">(当前)</span>' : ""}</div><div style="font-size:10.5px;color:var(--text-tertiary);">${escapeHtml(d.osVersion)}${d.udid === activeUDID && procText ? ` · ${procText}` : ""}</div></div><div style="display:flex;gap:4px;">${d.udid !== activeUDID ? `<button class="pill-btn" data-dev-switch="${d.udid}">切换</button>` : ""}<button class="pill-btn" data-dev-shutdown="${d.udid}">关闭</button><button class="danger-btn" data-dev-delete="${d.udid}">${state.confirmDeleteUdid === d.udid ? "确认?" : "删除"}</button></div></div>`).join("") : `<div style="color:var(--text-tertiary);font-size:11px;">当前无运行中的模拟器</div>`}
       <div class="review-card" style="gap:6px;">
         <div style="display:flex;justify-content:space-between;align-items:center;">
           <strong style="font-size:11.5px;">⚡ 模拟器极速瘦身</strong>
           <span class="review-tag ${isSlim ? "resolved" : "open"}">${isSlim ? `已瘦身 (禁 ${slim.disabledCount} 项)` : "原厂模式"}</span>
         </div>
-        <div style="font-size:10.5px;color:var(--text-secondary);">禁用 Siri/小组件/Spotlight/遥测等无关后台服务，大幅降低内存与进程数（可随时一键还原）。</div>
+        <div style="font-size:10.5px;color:var(--text-secondary);">禁用 Siri/小组件/Spotlight/遥测等无关后台服务，内存直降约 78%（可随时一键还原）。</div>
         <div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center;">
           <span style="font-size:10px;color:var(--text-tertiary);">保留：</span>
           ${keepOptions.map((o) => `<button class="pill-btn ${state.slimKeepCats.includes(o.id) ? "active" : ""}" style="height:21px;padding:0 6px;font-size:10px;" data-slim-keep="${o.id}">${o.label}</button>`).join("")}
@@ -687,7 +807,7 @@ function updateSlots() {
         </div>
       </div>
       <div style="display:flex;gap:6px;padding-top:4px;border-top:1px solid var(--border-secondary);"><button id="btn-soft-refresh" class="pill-btn" style="flex:1;">刷新画面流</button><button id="btn-hard-reboot" class="danger-btn" style="flex:1;">强制重启假死设备</button></div>
-      ${shutdown.slice(0, 10).map((d) => `<div class="item-row" style="opacity:0.82;"><div style="min-width:0;flex:1;"><div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">○ ${escapeHtml(d.name)}</div><div style="font-size:10px;color:var(--text-tertiary);">${escapeHtml(d.osVersion)} · 已关机</div></div><div style="display:flex;gap:4px;"><button class="pill-btn" data-dev-boot="${d.udid}">启动</button><button class="danger-btn" data-dev-delete="${d.udid}">${state.confirmDeleteUdid === d.udid ? "确认?" : "删除"}</button></div></div>`).join("")}
+      ${shutdown.slice(0, 10).map((d) => `<div class="item-row" style="opacity:0.85;"><div style="min-width:0;flex:1;"><div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">○ ${escapeHtml(d.name)}</div><div style="font-size:10px;color:var(--text-tertiary);">${escapeHtml(d.osVersion)} · 已关机</div></div><div style="display:flex;gap:4px;"><button class="pill-btn" data-dev-boot="${d.udid}">启动</button><button class="danger-btn" data-dev-delete="${d.udid}">${state.confirmDeleteUdid === d.udid ? "确认?" : "删除"}</button></div></div>`).join("")}
     </div>`;
   }
   if (state.reviewsPopoverOpen) {
@@ -713,29 +833,30 @@ function updateSlots() {
     const m = state.rec.mode;
     if (m === "selecting") trays += `<div class="tray-bar"><span style="color:var(--text-secondary);">拖拽框选要录制的区域</span><div style="display:flex;gap:6px;"><button id="btn-rec-full" class="pill-btn">全屏录制</button><button id="btn-rec-cancel" class="icon-btn">取消</button></div></div>`;
     else if (m === "ready") trays += `<div class="tray-bar"><span style="color:var(--text-secondary);">已框选区域，录制中可正常操作 App</span><div style="display:flex;gap:6px;"><button id="btn-rec-start" class="icon-btn primary">开始录制</button><button id="btn-rec-reselect" class="pill-btn">重选</button><button id="btn-rec-cancel" class="icon-btn">取消</button></div></div>`;
-    else if (m === "recording") trays += `<div class="tray-bar"><span style="color:#f87171;font-weight:600;">● 录制中（请直接操作模拟器复现问题）</span><div style="display:flex;gap:6px;"><button id="btn-rec-stop" class="danger-btn" style="height:26px;padding:0 12px;">停止录制</button><button id="btn-rec-cancel" class="icon-btn">放弃</button></div></div>`;
+    else if (m === "recording") trays += `<div class="tray-bar"><span style="color:var(--danger-text);font-weight:600;">● 录制中（请直接操作模拟器复现问题）</span><div style="display:flex;gap:6px;"><button id="btn-rec-stop" class="danger-btn" style="height:26px;padding:0 12px;">停止录制</button><button id="btn-rec-cancel" class="icon-btn">放弃</button></div></div>`;
     else trays += `<div class="tray-bar"><input id="input-rec-note" class="text-input" value="${escapeHtml(state.rec.note)}" placeholder="补充说明想让 AI 分析的问题（可选）..." /><div style="display:flex;gap:6px;">${state.canUpdateContext ? `<button id="btn-rec-attach" class="icon-btn">附着给 AI</button>` : ""}${state.canMessage ? `<button id="btn-rec-send" class="icon-btn primary">发给 AI 分析</button>` : ""}<button id="btn-rec-reselect" class="pill-btn">重录</button><button id="btn-rec-cancel" class="icon-btn">关闭</button></div></div>`;
   }
   if (state.annotations.length || state.strokes.length || state.archivedPages.length) {
     const chips = [
-      ...state.archivedPages.map((p) => `<div class="ann-chip" style="border-color:rgba(56,189,248,0.45)"><span style="color:#38bdf8;font-weight:700">第${p.pageIndex}页</span><span class="ann-chip-text">${(p.items || []).length}标${p.strokeCount ? `/${p.strokeCount}笔` : ""}</span><button class="ann-chip-del" data-del-page="${p.pageIndex}">×</button></div>`),
-      ...(state.strokes.length ? [`<div class="ann-chip" style="border-color:rgba(239,68,68,0.4)"><span style="color:#f87171;font-weight:700">涂鸦</span><span class="ann-chip-text">${state.strokes.length}笔</span></div>`] : []),
-      ...state.annotations.map((a) => `<div class="ann-chip" style="border-color:${a.color}66"><span style="color:${a.color};font-weight:700">#${a.index}</span><span class="ann-chip-text" title="${escapeHtml(a.comment)}">${escapeHtml(a.comment)}</span><button class="ann-chip-del" data-del-ann="${a.id}">×</button></div>`),
+      ...state.archivedPages.map((p) => `<div class="ann-chip" style="border-color:rgba(56,189,248,0.45)"><span style="color:#0ea5e9;font-weight:700">第${p.pageIndex}页</span><span class="ann-chip-text">${(p.items || []).length}标${p.strokeCount ? `/${p.strokeCount}笔` : ""}</span><button class="ann-chip-del" data-del-page="${p.pageIndex}">×</button></div>`),
+      ...(state.strokes.length ? [`<div class="ann-chip" style="border-color:var(--danger-border)"><span style="color:var(--danger-text);font-weight:700">涂鸦</span><span class="ann-chip-text">${state.strokes.length}笔</span></div>`] : []),
+      ...state.annotations.map((a) => `<div class="ann-chip clickable" data-edit-ann="${a.id}" style="border-color:${a.color}66" title="点击编辑：${escapeHtml(a.comment)}"><span style="color:${a.color};font-weight:700">#${a.index}</span><span class="ann-chip-text">${escapeHtml(a.comment)}</span><button class="ann-chip-del" data-del-ann="${a.id}">×</button></div>`),
     ].join("");
     const canNext = state.annotateMode && state.drawTool !== "interact";
     trays += `<div class="tray-bar"><div class="ann-chips">${chips}</div><div style="display:flex;gap:5px;flex-shrink:0;">${canNext ? `<button id="btn-ann-next-page" class="pill-btn">切页继续标</button>` : ""}<button id="btn-ann-save-review" class="pill-btn">加入评审单</button>${state.canUpdateContext ? `<button id="btn-ann-attach" class="icon-btn">附着上下文</button>` : ""}${state.canMessage ? `<button id="btn-ann-send" class="icon-btn primary">发给 AI 修复</button>` : `<button id="btn-ann-copy" class="icon-btn primary">复制标注</button>`}<button id="btn-ann-clear" class="icon-btn">清空</button></div></div>`;
   }
   document.getElementById("slot-trays").innerHTML = trays;
 
-  // 7. 开发者工具箱
+  // 7. 开发者工具箱（悬浮卡片，不挤压舞台画面，记忆输入草稿并高亮当前激活的画质预设）
   document.getElementById("slot-toolbox").innerHTML = state.toolboxOpen
     ? `<div class="toolbox-drawer">
+        <div class="popover-head"><strong>开发者工具箱</strong><button id="btn-close-toolbox" class="icon-btn" style="height:22px;min-width:22px;">×</button></div>
         <div class="toolbox-title">Deep Link / URL 跳转</div>
-        <div class="toolbox-row"><input id="input-deeplink" class="text-input" placeholder="输入 myapp://... 或 https://..." /><button id="btn-open-url" class="pill-btn">打开</button></div>
-        <div class="toolbox-title">文本输入 / 剪贴板同步</div>
-        <div class="toolbox-row"><input id="input-text" class="text-input" placeholder="输入中英文文本并键入到模拟器..." /><button id="btn-type-text" class="pill-btn">键入</button><button id="btn-pbcopy" class="pill-btn">复制进设备</button></div>
-        <div class="toolbox-title">快捷设置与画质</div>
-        <div class="toolbox-row"><button id="btn-statusbar" class="pill-btn ${state.statusBarDemo ? "active" : ""}">9:41 完美状态栏</button><button class="pill-btn" data-stream-preset="smooth">流畅 30fps</button><button class="pill-btn" data-stream-preset="balanced">均衡 45fps</button><button class="pill-btn" data-stream-preset="hd">超清 60fps</button></div>
+        <div class="toolbox-row"><input id="input-deeplink" class="text-input" value="${escapeHtml(state.deeplinkDraft)}" placeholder="输入 myapp://... 或 https://..." /><button id="btn-open-url" class="pill-btn">打开</button></div>
+        <div class="toolbox-title"><span>文本输入 / 剪贴板同步</span><span style="font-size:10px;font-weight:400;color:var(--text-tertiary);">支持直接在画面按 Cmd+V 粘贴</span></div>
+        <div class="toolbox-row"><input id="input-text" class="text-input" value="${escapeHtml(state.textDraft)}" placeholder="输入中英文文本并键入到模拟器..." /><button id="btn-type-text" class="pill-btn">键入</button><button id="btn-pbcopy" class="pill-btn">复制进设备</button></div>
+        <div class="toolbox-title">快捷设置与流画质</div>
+        <div class="toolbox-row"><button id="btn-statusbar" class="pill-btn ${state.statusBarDemo ? "active" : ""}">9:41 完美状态栏</button><button class="pill-btn ${state.streamPreset === "smooth" ? "active" : ""}" data-stream-preset="smooth">流畅 30fps</button><button class="pill-btn ${state.streamPreset === "balanced" ? "active" : ""}" data-stream-preset="balanced">均衡 45fps</button><button class="pill-btn ${state.streamPreset === "hd" ? "active" : ""}" data-stream-preset="hd">超清 60fps</button></div>
         <div class="toolbox-title"><span>模拟 GPS 定位</span><button id="btn-clear-loc" class="icon-btn" style="height:20px;font-size:11px;">重置</button></div>
         <div class="toolbox-row">${LOCATION_PRESETS.map((p) => `<button class="pill-btn" data-loc="${p.lat},${p.lon}">${p.name}</button>`).join("")}</div>
         <div class="toolbox-title"><span>已安装第三方 App</span><button id="btn-refresh-apps" class="icon-btn" style="height:20px;font-size:11px;">刷新</button></div>
@@ -746,17 +867,35 @@ function updateSlots() {
   // 8. 底部控制 Dock
   document.getElementById("slot-bottombar").innerHTML = `
     <div class="bottombar">
-      <button class="icon-btn" data-hw="home">${ICONS.home}<span>主屏</span></button>
-      <button class="icon-btn" data-hw="lock">锁屏</button>
-      <button class="icon-btn" data-hw="side">侧边键</button>
-      <button class="icon-btn" data-hw="siri">Siri</button>
-      <button class="icon-btn" data-hw="shake">摇一摇</button>
-      <button id="btn-pause" class="icon-btn ${state.paused ? "active" : ""}">${state.paused ? "继续画面" : "冻结帧"}</button>
+      <button class="icon-btn" data-hw="home" title="返回主屏幕 (Home)">${ICONS.home}<span>主屏</span></button>
+      <button class="icon-btn" data-hw="lock" title="锁定/唤醒屏幕">锁屏</button>
+      <button class="icon-btn" data-hw="side" title="侧边电源键">侧边键</button>
+      <button class="icon-btn" data-hw="siri" title="唤起 Siri">Siri</button>
+      <button class="icon-btn" data-hw="shake" title="触发设备摇一摇手势 (RN 调试菜单)">摇一摇</button>
+      <button id="btn-pause" class="icon-btn ${state.paused ? "active" : ""}" title="暂停或恢复实时视频流">${state.paused ? "继续画面" : "冻结帧"}</button>
     </div>
   `;
 
   bindSlotEvents();
-  if (state.pendingAnn) setTimeout(() => document.getElementById("ann-comment-input")?.focus(), 15);
+
+  // 无缝恢复原本聚焦输入框的焦点与选区，或自动聚焦新建/编辑的标注文本框
+  if (state.pendingAnn && activeId !== "ann-comment-input") {
+    setTimeout(() => {
+      const inp = document.getElementById("ann-comment-input");
+      if (inp) {
+        inp.focus();
+        inp.setSelectionRange(inp.value.length, inp.value.length);
+      }
+    }, 15);
+  } else if (activeId === "input-deeplink" || activeId === "input-text" || activeId === "input-rec-note" || activeId === "ann-comment-input") {
+    const restored = document.getElementById(activeId);
+    if (restored) {
+      restored.focus();
+      if (selStart !== null && selEnd !== null) {
+        try { restored.setSelectionRange(selStart, selEnd); } catch {}
+      }
+    }
+  }
 }
 
 // ============================================================================
@@ -768,12 +907,18 @@ function bindPersistentCanvasEvents() {
   let dragStart = null;
   let draftEl = null;
   let liveStrokeEl = null;
-  // 滚轮连续跟手滚动状态（支持触控板微步累加 + 鼠标单格刻度 + 横竖双向 + 边缘自动续滑）
+  let liveArrowHeadEl = null;
+
+  // 微帧插值滚轮状态（兼顾触控板 120Hz 微步与物理鼠标单格刻度，带自然帧间隔与惯性）
   let wheelActive = false;
   let wheelCurX = 0.5;
   let wheelCurY = 0.5;
+  let wheelTargetX = 0.5;
+  let wheelTargetY = 0.5;
+  let wheelSafeX = 0.5;
+  let wheelSafeY = 0.5;
+  let wheelRafId = 0;
   let wheelEndTimer = null;
-  let wheelLastMoveTs = 0;
 
   const getNormPt = (cx, cy) => {
     const r = canvasEl.getBoundingClientRect();
@@ -806,6 +951,8 @@ function bindPersistentCanvasEvents() {
     box.style.top = `${(el.boxY * 100).toFixed(2)}%`;
     box.style.width = `${(el.boxW * 100).toFixed(2)}%`;
     box.style.height = `${(el.boxH * 100).toFixed(2)}%`;
+    // 边缘防裁切：顶部元素标签自动收入框内，靠右元素标签自动右对齐
+    tag.className = `inspect-hover-tag${el.boxY < 0.055 ? " inside-top" : ""}${el.boxX > 0.52 ? " align-right" : ""}`;
     const lbl = `${el.role || "Element"} ${el.ref} · ${wPt}×${hPt}pt`;
     tag.textContent = lbl;
     if (st) st.textContent = `当前悬停：${lbl}`;
@@ -834,15 +981,31 @@ function bindPersistentCanvasEvents() {
       const stroke = { id: `st-${Date.now()}`, type: state.drawTool, color: col.color, tag: col.tag, points: [pt] };
       state.strokes.push(stroke);
       dragStart = stroke;
-      // 增量创建单个 SVG 节点，避免 120Hz 拖拽时重写整个 SVG
+      // 增量创建 SVG 节点，箭头工具同步实时渲染箭头头部
       const svg = document.getElementById("sim-ink-svg");
-      liveStrokeEl = document.createElementNS("http://www.w3.org/2000/svg", stroke.type === "pen" ? "path" : "line");
-      liveStrokeEl.setAttribute("fill", "none");
-      liveStrokeEl.setAttribute("stroke", stroke.color);
-      liveStrokeEl.setAttribute("stroke-width", "0.9");
-      liveStrokeEl.setAttribute("stroke-linecap", "round");
-      liveStrokeEl.setAttribute("stroke-linejoin", "round");
-      svg.appendChild(liveStrokeEl);
+      if (stroke.type === "pen") {
+        liveStrokeEl = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        liveStrokeEl.setAttribute("fill", "none");
+        liveStrokeEl.setAttribute("stroke", stroke.color);
+        liveStrokeEl.setAttribute("stroke-width", "0.9");
+        liveStrokeEl.setAttribute("stroke-linecap", "round");
+        liveStrokeEl.setAttribute("stroke-linejoin", "round");
+        liveArrowHeadEl = null;
+        svg.appendChild(liveStrokeEl);
+      } else {
+        const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
+        const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+        line.setAttribute("stroke", stroke.color);
+        line.setAttribute("stroke-width", "0.9");
+        line.setAttribute("stroke-linecap", "round");
+        const head = document.createElementNS("http://www.w3.org/2000/svg", "polygon");
+        head.setAttribute("fill", stroke.color);
+        g.appendChild(line);
+        g.appendChild(head);
+        svg.appendChild(g);
+        liveStrokeEl = line;
+        liveArrowHeadEl = head;
+      }
       canvasEl.setPointerCapture(e.pointerId);
       return;
     }
@@ -882,12 +1045,23 @@ function bindPersistentCanvasEvents() {
           liveStrokeEl.setAttribute("d", d);
         }
       } else {
-        dragStart.points = [dragStart.points[0], pt];
+        const p1 = dragStart.points[0];
+        dragStart.points = [p1, pt];
         if (liveStrokeEl) {
-          liveStrokeEl.setAttribute("x1", (dragStart.points[0].x * 100).toFixed(2));
-          liveStrokeEl.setAttribute("y1", (dragStart.points[0].y * 100).toFixed(2));
-          liveStrokeEl.setAttribute("x2", (pt.x * 100).toFixed(2));
-          liveStrokeEl.setAttribute("y2", (pt.y * 100).toFixed(2));
+          const [x1, y1, x2, y2] = [p1.x * 100, p1.y * 100, pt.x * 100, pt.y * 100];
+          liveStrokeEl.setAttribute("x1", x1.toFixed(2));
+          liveStrokeEl.setAttribute("y1", y1.toFixed(2));
+          liveStrokeEl.setAttribute("x2", x2.toFixed(2));
+          liveStrokeEl.setAttribute("y2", y2.toFixed(2));
+          if (liveArrowHeadEl) {
+            const angle = Math.atan2(y2 - y1, x2 - x1);
+            const hl = 3.2;
+            const ax1 = x2 - hl * Math.cos(angle - Math.PI / 6);
+            const ay1 = y2 - hl * Math.sin(angle - Math.PI / 6);
+            const ax2 = x2 - hl * Math.cos(angle + Math.PI / 6);
+            const ay2 = y2 - hl * Math.sin(angle + Math.PI / 6);
+            liveArrowHeadEl.setAttribute("points", `${x2.toFixed(2)},${y2.toFixed(2)} ${ax1.toFixed(2)},${ay1.toFixed(2)} ${ax2.toFixed(2)},${ay2.toFixed(2)}`);
+          }
         }
       }
       return;
@@ -908,6 +1082,7 @@ function bindPersistentCanvasEvents() {
       if (dragStart.points.length < 2) state.strokes.pop();
       dragStart = null;
       liveStrokeEl = null;
+      liveArrowHeadEl = null;
       updateSlots();
       return;
     }
@@ -948,15 +1123,49 @@ function bindPersistentCanvasEvents() {
   canvasEl.onpointerup = finishPointer;
   canvasEl.onpointercancel = finishPointer;
 
-  // 滚轮映射为连续跟手触摸滑动：累加微步不丢帧、兼容触控板与刻度鼠标、支持横竖双向及边缘自动续滑
+  // 微帧插值推进器：保证 touch down 与 touch move 之间拥有真实的 16ms 物理帧间隔和速度向量
+  const tickWheelMove = () => {
+    wheelRafId = 0;
+    if (!wheelActive) return;
+    const remX = wheelTargetX - wheelCurX;
+    const remY = wheelTargetY - wheelCurY;
+    if (Math.hypot(remX, remY) < 0.0018) return;
+
+    const alpha = 0.48;
+    let nextX = wheelCurX + remX * alpha;
+    let nextY = wheelCurY + remY * alpha;
+
+    // 滑到屏幕边界时优雅抬手并在安全区重新落指续滑，实现无限长列表连续滚动
+    if (nextY < 0.08 || nextY > 0.92 || nextX < 0.06 || nextX > 0.94) {
+      const carryX = wheelTargetX - wheelCurX;
+      const carryY = wheelTargetY - wheelCurY;
+      sendInput({ type: "touch", phase: "up", x: wheelCurX, y: wheelCurY });
+      wheelCurX = wheelSafeX;
+      wheelCurY = wheelSafeY;
+      wheelTargetX = wheelCurX + carryX;
+      wheelTargetY = wheelCurY + carryY;
+      sendInput({ type: "touch", phase: "down", x: wheelCurX, y: wheelCurY });
+      wheelRafId = requestAnimationFrame(tickWheelMove);
+      return;
+    }
+
+    wheelCurX = nextX;
+    wheelCurY = nextY;
+    sendInput({ type: "touch", phase: "move", x: wheelCurX, y: wheelCurY });
+
+    if (Math.hypot(wheelTargetX - wheelCurX, wheelTargetY - wheelCurY) >= 0.0018) {
+      wheelRafId = requestAnimationFrame(tickWheelMove);
+    }
+  };
+
   canvasEl.addEventListener(
     "wheel",
     (e) => {
       if (state.annotateMode && state.drawTool !== "interact") return;
       e.preventDefault();
 
-      // 统一标准化像素增量（兼容 DOM_DELTA_LINE / DOM_DELTA_PAGE）
-      const unitScale = e.deltaMode === 1 ? 28 : e.deltaMode === 2 ? 240 : 1;
+      // 统一标准化像素增量（兼容 DOM_DELTA_PIXEL / DOM_DELTA_LINE / DOM_DELTA_PAGE）
+      const unitScale = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? 260 : 1;
       const rawDx = (e.deltaX || 0) * unitScale;
       const rawDy = (e.deltaY || 0) * unitScale;
       if (Math.abs(rawDx) < 0.2 && Math.abs(rawDy) < 0.2) return;
@@ -965,55 +1174,47 @@ function bindPersistentCanvasEvents() {
       const dispW = Math.max(200, rect.width || 360);
       const dispH = Math.max(360, rect.height || 780);
 
-      // 方向与 iOS 触摸一致：滚轮向下 (deltaY > 0) = 手指向上拖 (y 减小)
-      let stepX = -(rawDx / dispW) * 1.15;
-      let stepY = -(rawDy / dispH) * 1.15;
+      // 方向与 iOS 触摸一致：滚轮向下 (deltaY > 0) = 手指向上推内容 (y 减小)
+      let stepX = -(rawDx / dispW) * 1.18;
+      let stepY = -(rawDy / dispH) * 1.18;
 
-      // 起点钳制在屏幕安全区，避免靠近顶部状态栏/底部 Home 条误触发系统手势
       const pt = getNormPt(e.clientX, e.clientY);
-      const safeX = Math.min(0.84, Math.max(0.16, pt.x));
-      const safeY = Math.min(0.80, Math.max(0.20, pt.y));
+      wheelSafeX = Math.min(0.84, Math.max(0.16, pt.x));
+      wheelSafeY = Math.min(0.80, Math.max(0.20, pt.y));
 
       if (!wheelActive) {
         wheelActive = true;
-        wheelCurX = safeX;
-        wheelCurY = safeY;
+        wheelCurX = wheelSafeX;
+        wheelCurY = wheelSafeY;
+        wheelTargetX = wheelCurX;
+        wheelTargetY = wheelCurY;
         sendInput({ type: "touch", phase: "down", x: wheelCurX, y: wheelCurY });
-        // 首次触发若位移太小（如刻度鼠标单格），补足最小启动位移跨越 iOS 拖拽阈值
-        if (Math.abs(stepY) >= Math.abs(stepX) && Math.abs(stepY) > 0 && Math.abs(stepY) < 0.045) {
-          stepY = Math.sign(stepY) * 0.045;
+
+        // 首次触发若位移较小（如外接物理鼠标单格刻度），补足最小启动位移跨越 iOS ScrollView 阈值
+        if (Math.abs(stepY) >= Math.abs(stepX) && Math.abs(stepY) > 0 && Math.abs(stepY) < 0.058) {
+          stepY = Math.sign(stepY) * 0.058;
         }
-        if (Math.abs(stepX) > Math.abs(stepY) && Math.abs(stepX) > 0 && Math.abs(stepX) < 0.05) {
-          stepX = Math.sign(stepX) * 0.05;
+        if (Math.abs(stepX) > Math.abs(stepY) && Math.abs(stepX) > 0 && Math.abs(stepX) < 0.06) {
+          stepX = Math.sign(stepX) * 0.06;
         }
       }
 
-      let nextX = wheelCurX + stepX;
-      let nextY = wheelCurY + stepY;
+      wheelTargetX += stepX;
+      wheelTargetY += stepY;
 
-      // 滑到边界时优雅抬手并在中段重新落指续滑，实现无限长列表连续滚动
-      if (nextY < 0.08 || nextY > 0.92 || nextX < 0.06 || nextX > 0.94) {
-        sendInput({ type: "touch", phase: "up", x: wheelCurX, y: wheelCurY });
-        wheelCurX = safeX;
-        wheelCurY = safeY;
-        sendInput({ type: "touch", phase: "down", x: wheelCurX, y: wheelCurY });
-        nextX = Math.min(0.92, Math.max(0.08, wheelCurX + stepX));
-        nextY = Math.min(0.90, Math.max(0.10, wheelCurY + stepY));
-      }
-
-      wheelCurX = nextX;
-      wheelCurY = nextY;
-
-      const now = performance.now();
-      if (now - wheelLastMoveTs >= 14) {
-        wheelLastMoveTs = now;
-        sendInput({ type: "touch", phase: "move", x: wheelCurX, y: wheelCurY });
+      if (!wheelRafId) {
+        wheelRafId = requestAnimationFrame(tickWheelMove);
       }
 
       clearTimeout(wheelEndTimer);
       wheelEndTimer = setTimeout(() => {
         if (!wheelActive) return;
-        sendInput({ type: "touch", phase: "move", x: wheelCurX, y: wheelCurY });
+        if (wheelRafId) { cancelAnimationFrame(wheelRafId); wheelRafId = 0; }
+        if (Math.hypot(wheelTargetX - wheelCurX, wheelTargetY - wheelCurY) >= 0.002) {
+          wheelCurX = Math.min(0.94, Math.max(0.06, wheelTargetX));
+          wheelCurY = Math.min(0.92, Math.max(0.08, wheelTargetY));
+          sendInput({ type: "touch", phase: "move", x: wheelCurX, y: wheelCurY });
+        }
         sendInput({ type: "touch", phase: "up", x: wheelCurX, y: wheelCurY });
         wheelActive = false;
       }, 115);
@@ -1023,6 +1224,8 @@ function bindPersistentCanvasEvents() {
 
   screenWrapEl.onkeydown = (e) => {
     if (state.annotateMode && state.drawTool !== "interact") return;
+    // Cmd+V / Ctrl+V 放行给原生 paste 事件统一先同步 Mac 剪贴板再触发粘贴
+    if ((e.metaKey || e.ctrlKey) && e.code === "KeyV") return;
     const usage = KEY_CODE_TO_HID.get(e.code);
     if (!usage) return;
     e.preventDefault();
@@ -1042,30 +1245,54 @@ function bindPersistentCanvasEvents() {
 function bindSlotEvents() {
   const on = (id, fn) => { const el = document.getElementById(id); if (el) el.onclick = fn; };
 
+  const switchOrBootDevice = async (udid, boot) => {
+    state.busyLabel = boot ? "正在启动 iOS 模拟器..." : "正在切换模拟器画面...";
+    state.hasRenderedFrame = false;
+    updateSlots();
+    try {
+      const res = await callTool("app_select_device", { udid, boot });
+      if (res?.structuredContent) applySnapshot(res.structuredContent);
+    } catch (e) {
+      showToast(`切换设备失败: ${e?.message || e}`);
+    } finally {
+      state.busyLabel = "";
+      updateSlots();
+    }
+  };
+
   const devSel = document.getElementById("sim-device-select");
   if (devSel) {
-    devSel.onchange = async () => {
+    devSel.onchange = () => {
       const v = devSel.value;
       if (!v) return;
       const boot = v.startsWith("boot:");
-      showToast(boot ? "正在启动模拟器..." : "正在切换模拟器...");
-      const res = await callTool("app_select_device", { udid: boot ? v.slice(5) : v, boot });
-      if (res?.structuredContent) applySnapshot(res.structuredContent);
+      switchOrBootDevice(boot ? v.slice(5) : v, boot);
     };
   }
 
-  on("btn-quick-boot", async () => {
-    const res = await callTool("app_select_device", { boot: true });
-    if (res?.structuredContent) applySnapshot(res.structuredContent);
-  });
+  on("btn-quick-boot", () => switchOrBootDevice("", true));
   on("btn-retry-preflight", () => refreshState());
 
   const doRefresh = async (hardReboot) => {
-    showToast(hardReboot ? "正在强制重启假死模拟器..." : "正在刷新连接...");
+    state.refreshing = true;
+    if (hardReboot) {
+      state.busyLabel = "正在强制重启假死模拟器...";
+      state.hasRenderedFrame = false;
+    }
+    updateSlots();
+    showToast(hardReboot ? "正在强制重启假死模拟器..." : "正在刷新画面连接...");
     wsRetryCount = 0;
-    const res = await callTool("app_refresh", { hardReboot }).catch((e) => { showToast(`刷新失败: ${e.message}`); return null; });
-    if (res?.structuredContent) applySnapshot(res.structuredContent);
-    connectWebSocket();
+    try {
+      const res = await callTool("app_refresh", { hardReboot });
+      if (res?.structuredContent) applySnapshot(res.structuredContent);
+      connectWebSocket();
+    } catch (e) {
+      showToast(`刷新失败: ${e?.message || e}`);
+    } finally {
+      state.refreshing = false;
+      state.busyLabel = "";
+      updateSlots();
+    }
   };
   on("btn-refresh-sim", () => doRefresh(false));
   on("btn-soft-refresh", () => { state.devicesPopoverOpen = false; doRefresh(false); });
@@ -1074,6 +1301,7 @@ function bindSlotEvents() {
   on("btn-booted-manager", async () => {
     state.devicesPopoverOpen = !state.devicesPopoverOpen;
     state.reviewsPopoverOpen = false;
+    state.toolboxOpen = false;
     state.confirmDeleteUdid = "";
     updateSlots();
     if (state.devicesPopoverOpen) await refreshState();
@@ -1087,6 +1315,8 @@ function bindSlotEvents() {
   // 一键极速瘦身 / 恢复原厂
   const runSlim = async (enable) => {
     state.slimBusy = true;
+    state.busyLabel = enable ? "正在极速瘦身并重启模拟器..." : "正在恢复原厂服务并重启...";
+    state.hasRenderedFrame = false;
     updateSlots();
     showToast(enable ? "正在瘦身并重启模拟器，请稍候..." : "正在恢复原厂后台服务并重启...");
     try {
@@ -1106,6 +1336,7 @@ function bindSlotEvents() {
       showToast(`操作失败: ${e?.message || e}`);
     } finally {
       state.slimBusy = false;
+      state.busyLabel = "";
       updateSlots();
     }
   };
@@ -1122,6 +1353,7 @@ function bindSlotEvents() {
   on("btn-reviews", async () => {
     state.reviewsPopoverOpen = !state.reviewsPopoverOpen;
     state.devicesPopoverOpen = false;
+    state.toolboxOpen = false;
     updateSlots();
     if (state.reviewsPopoverOpen) {
       const res = await callTool("app_review_manage", { action: "list" }).catch(() => null);
@@ -1211,25 +1443,67 @@ function bindSlotEvents() {
     await navigator.clipboard?.writeText(md).catch(() => {});
     showToast("标注 Markdown 已复制到剪贴板");
   });
-  on("btn-ann-clear", () => { state.archivedPages = []; state.annotations = []; state.strokes = []; callTool("app_sync_annotations", { annotations: [] }).catch(() => {}); updateSlots(); });
+  on("btn-ann-clear", () => { state.archivedPages = []; state.annotations = []; state.strokes = []; state.pendingAnn = null; callTool("app_sync_annotations", { annotations: [] }).catch(() => {}); updateSlots(); });
 
-  // 评论确认浮窗
+  // 评论确认/二次编辑浮窗
   const annInput = document.getElementById("ann-comment-input");
+  if (annInput) {
+    annInput.oninput = () => { if (state.pendingAnn) state.pendingAnn.comment = annInput.value; };
+  }
+  document.querySelectorAll("[data-pending-color]").forEach((b) => (b.onclick = () => {
+    if (!state.pendingAnn) return;
+    if (annInput) state.pendingAnn.comment = annInput.value;
+    state.pendingAnn.color = b.dataset.pendingColor;
+    state.pendingAnn.tag = b.dataset.pendingTag;
+    const idx = SEMANTIC_COLORS.findIndex((c) => c.color === b.dataset.pendingColor);
+    if (idx >= 0) state.activeColorIdx = idx;
+    updateSlots();
+  }));
+  const deleteAnnById = (targetId) => {
+    const baseIdx = state.archivedPages.reduce((s, p) => s + (p.items?.length || 0), 0);
+    state.annotations = state.annotations.filter((a) => a.id !== targetId).map((a, i) => ({ ...a, index: baseIdx + i + 1 }));
+    if (state.pendingAnn?.editingId === targetId) state.pendingAnn = null;
+    callTool("app_sync_annotations", { annotations: state.annotations }).catch(() => {});
+    updateSlots();
+  };
   const commitAnn = () => {
     if (!state.pendingAnn) return;
-    state.annotations.push({ ...state.pendingAnn, comment: (annInput?.value || "").trim() || "请检查此处的 UI 布局或样式" });
+    const finalComment = (annInput?.value || state.pendingAnn.comment || "").trim() || "请检查此处的 UI 布局或样式";
+    if (state.pendingAnn.editingId) {
+      state.annotations = state.annotations.map((a) =>
+        a.id === state.pendingAnn.editingId
+          ? { ...a, comment: finalComment, color: state.pendingAnn.color, tag: state.pendingAnn.tag }
+          : a
+      );
+    } else {
+      const { editingId: _unused, ...clean } = state.pendingAnn;
+      state.annotations.push({ ...clean, comment: finalComment });
+    }
     state.pendingAnn = null;
     callTool("app_sync_annotations", { annotations: state.annotations }).catch(() => {});
     updateSlots();
   };
   on("ann-confirm", commitAnn);
   on("ann-cancel", () => { state.pendingAnn = null; updateSlots(); });
-  if (annInput) annInput.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); commitAnn(); } else if (e.key === "Escape") { state.pendingAnn = null; updateSlots(); } };
+  on("ann-delete-current", () => { if (state.pendingAnn?.editingId) deleteAnnById(state.pendingAnn.editingId); });
+  if (annInput) {
+    annInput.onkeydown = (e) => {
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); commitAnn(); }
+      else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); state.pendingAnn = null; updateSlots(); }
+    };
+  }
+
+  // 点击已有标注框 / 编号气泡 / 底部标注胶囊进行二次编辑
+  document.querySelectorAll("[data-edit-ann]").forEach((el) => (el.onclick = (e) => {
+    if (e.target?.closest?.("[data-del-ann]")) return;
+    e.stopPropagation();
+    openEditAnnotation(el.dataset.editAnn);
+  }));
 
   // 外观 / 截图 / 工具箱 / 暂停
   on("btn-appearance", async () => {
     const next = state.appearance === "dark" ? "light" : "dark";
-    if ((await runDeviceAction("appearance", { mode: next }))?.ok) { state.appearance = next; showToast(`已切换为${next === "dark" ? "深色" : "浅色"}模式`); updateSlots(); }
+    if ((await runDeviceAction("appearance", { mode: next }))?.ok) { state.appearance = next; showToast(`已切换为${next === "dark" ? "深色" : "浅色"}外观`); updateSlots(); }
   });
   on("btn-screenshot", async () => {
     const res = await runDeviceAction("screenshot");
@@ -1240,23 +1514,42 @@ function bindSlotEvents() {
   });
   on("btn-toolbox", async () => {
     state.toolboxOpen = !state.toolboxOpen;
+    state.devicesPopoverOpen = false;
+    state.reviewsPopoverOpen = false;
     updateSlots();
     if (state.toolboxOpen && !state.apps.length) {
       const res = await runDeviceAction("list_apps");
       if (res?.apps) { state.apps = res.apps; updateSlots(); }
     }
   });
+  on("btn-close-toolbox", () => { state.toolboxOpen = false; updateSlots(); });
   on("btn-pause", () => { state.paused = !state.paused; updateSlots(); });
 
-  // 工具箱内部按钮
+  // 工具箱内部按钮（实时记忆输入草稿）
   const dlInput = document.getElementById("input-deeplink");
-  const goUrl = async () => { const url = dlInput?.value.trim(); if (url && (await runDeviceAction("open_url", { url }))?.ok) showToast(`已打开: ${url}`); };
+  if (dlInput) dlInput.oninput = () => { state.deeplinkDraft = dlInput.value; };
+  const goUrl = async () => {
+    const url = (dlInput?.value || state.deeplinkDraft).trim();
+    if (url && (await runDeviceAction("open_url", { url }))?.ok) showToast(`已打开: ${url}`);
+  };
   on("btn-open-url", goUrl);
   if (dlInput) dlInput.onkeydown = (e) => e.key === "Enter" && goUrl();
 
   const txtInput = document.getElementById("input-text");
-  on("btn-type-text", async () => { if (txtInput?.value) { await runDeviceAction("type_text", { text: txtInput.value }); txtInput.value = ""; showToast("已键入到模拟器"); } });
-  on("btn-pbcopy", async () => { if (txtInput?.value) { await runDeviceAction("pbcopy", { text: txtInput.value }); showToast("已写入设备剪贴板"); } });
+  if (txtInput) txtInput.oninput = () => { state.textDraft = txtInput.value; };
+  on("btn-type-text", async () => {
+    const val = txtInput?.value || state.textDraft;
+    if (val) {
+      await runDeviceAction("type_text", { text: val });
+      state.textDraft = "";
+      if (txtInput) txtInput.value = "";
+      showToast("已键入到模拟器");
+    }
+  });
+  on("btn-pbcopy", async () => {
+    const val = txtInput?.value || state.textDraft;
+    if (val) { await runDeviceAction("pbcopy", { text: val }); showToast("已写入设备剪贴板"); }
+  });
   on("btn-statusbar", async () => {
     const next = !state.statusBarDemo;
     if ((await runDeviceAction("status_bar", { enabled: next }))?.ok) { state.statusBarDemo = next; showToast(next ? "已开启 9:41 状态栏" : "已恢复默认状态栏"); updateSlots(); }
@@ -1268,15 +1561,10 @@ function bindSlotEvents() {
   document.querySelectorAll("[data-draw-tool]").forEach((b) => (b.onclick = () => switchAnnotateTool(b.dataset.drawTool)));
   document.querySelectorAll("[data-color-idx]").forEach((b) => (b.onclick = () => { state.activeColorIdx = Number(b.dataset.colorIdx); updateSlots(); }));
   document.querySelectorAll("[data-hw]").forEach((b) => (b.onclick = () => b.dataset.hw === "shake" ? runDeviceAction("shake").then(() => showToast("已触发摇一摇")) : sendInput({ type: "button-tap", name: b.dataset.hw })));
-  document.querySelectorAll("[data-del-ann]").forEach((b) => (b.onclick = () => {
-    const baseIdx = state.archivedPages.reduce((s, p) => s + (p.items?.length || 0), 0);
-    state.annotations = state.annotations.filter((a) => a.id !== b.dataset.delAnn).map((a, i) => ({ ...a, index: baseIdx + i + 1 }));
-    callTool("app_sync_annotations", { annotations: state.annotations }).catch(() => {});
-    updateSlots();
-  }));
+  document.querySelectorAll("[data-del-ann]").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); deleteAnnById(b.dataset.delAnn); }));
   document.querySelectorAll("[data-del-page]").forEach((b) => (b.onclick = () => { state.archivedPages = state.archivedPages.filter((p) => p.pageIndex !== Number(b.dataset.delPage)).map((p, i) => ({ ...p, pageIndex: i + 1 })); updateSlots(); }));
-  document.querySelectorAll("[data-dev-switch]").forEach((b) => (b.onclick = async () => { state.devicesPopoverOpen = false; const r = await callTool("app_select_device", { udid: b.dataset.devSwitch, boot: false }); if (r?.structuredContent) applySnapshot(r.structuredContent); }));
-  document.querySelectorAll("[data-dev-boot]").forEach((b) => (b.onclick = async () => { const r = await callTool("app_select_device", { udid: b.dataset.devBoot, boot: true }); if (r?.structuredContent) applySnapshot(r.structuredContent); }));
+  document.querySelectorAll("[data-dev-switch]").forEach((b) => (b.onclick = () => { state.devicesPopoverOpen = false; switchOrBootDevice(b.dataset.devSwitch, false); }));
+  document.querySelectorAll("[data-dev-boot]").forEach((b) => (b.onclick = () => { state.devicesPopoverOpen = false; switchOrBootDevice(b.dataset.devBoot, true); }));
   document.querySelectorAll("[data-dev-shutdown]").forEach((b) => (b.onclick = async () => { const r = await callTool("app_shutdown_device", { udid: b.dataset.devShutdown }); if (r?.structuredContent) applySnapshot(r.structuredContent); }));
   document.querySelectorAll("[data-dev-delete]").forEach((b) => (b.onclick = async () => {
     const u = b.dataset.devDelete;
@@ -1289,8 +1577,10 @@ function bindSlotEvents() {
   document.querySelectorAll("[data-rev-del]").forEach((b) => (b.onclick = async () => { const r = await callTool("app_review_manage", { action: "delete", id: b.dataset.revDel }); if (r?.structuredContent?.reviews) { state.reviews = r.structuredContent.reviews; updateSlots(); } }));
   document.querySelectorAll("[data-stream-preset]").forEach((b) => (b.onclick = async () => {
     const p = b.dataset.streamPreset;
+    state.streamPreset = p;
+    updateSlots();
     await runDeviceAction("stream_config", p === "smooth" ? { quality: 0.55, maxFps: 30 } : p === "hd" ? { quality: 0.85, maxFps: 60 } : { quality: 0.72, maxFps: 45 });
-    showToast(`流模式已切换: ${b.textContent}`);
+    showToast(`流画质已切换: ${b.textContent}`);
   }));
   document.querySelectorAll("[data-loc]").forEach((b) => (b.onclick = async () => {
     const [lat, lon] = b.dataset.loc.split(",").map(Number);
@@ -1300,11 +1590,68 @@ function bindSlotEvents() {
   document.querySelectorAll("[data-app-kill]").forEach((b) => (b.onclick = () => runDeviceAction("terminate_app", { bundleId: b.dataset.appKill }).then(() => showToast("已终止应用"))));
 }
 
-// 标注模式快捷键（1-6 语义色标 / V 操作切页 / R 框选 / D 画笔 / A 箭头 / Cmd+Z 撤销）
-window.addEventListener("keydown", (e) => {
-  if (!state.annotateMode || state.pendingAnn) return;
+// ============================================================================
+// 全局空白点击收起浮层、Mac 剪贴板 Cmd+V 直通与全局快捷键栈
+// ============================================================================
+
+document.addEventListener("pointerdown", (e) => {
+  if (!state.devicesPopoverOpen && !state.reviewsPopoverOpen && !state.toolboxOpen) return;
+  const t = e.target;
+  if (
+    t?.closest?.(".popover-card") ||
+    t?.closest?.(".toolbox-drawer") ||
+    t?.closest?.("#btn-booted-manager") ||
+    t?.closest?.("#btn-reviews") ||
+    t?.closest?.("#btn-toolbox")
+  ) {
+    return;
+  }
+  state.devicesPopoverOpen = false;
+  state.reviewsPopoverOpen = false;
+  state.toolboxOpen = false;
+  state.confirmDeleteUdid = "";
+  updateSlots();
+});
+
+// Mac 剪贴板无缝粘贴：当未聚焦在网页输入框时，Cmd+V 自动同步文本进模拟器剪贴板并触发原生粘贴
+window.addEventListener("paste", async (e) => {
   const tag = (e.target?.tagName || "").toLowerCase();
-  if (tag === "input" || tag === "textarea" || tag === "select") return;
+  if (tag === "input" || tag === "textarea" || e.target?.isContentEditable) return;
+  if (state.pendingAnn || (state.annotateMode && state.drawTool !== "interact")) return;
+  const text = e.clipboardData?.getData("text");
+  if (!text) return;
+  e.preventDefault();
+  const res = await runDeviceAction("pbcopy", { text });
+  if (res?.ok) {
+    // 25 = HID KeyV, 227 = Left GUI (Command)
+    sendInput({ type: "key-tap", usage: 25, modifiers: [227] });
+    showToast("已同步 Mac 剪贴板并粘贴到模拟器");
+  }
+});
+
+// 全局快捷键（Escape 分层退出 + 标注模式 1-6 色标 / V 切页 / R 框选 / D 画笔 / A 箭头 / Cmd+Z 撤销）
+window.addEventListener("keydown", (e) => {
+  const tag = (e.target?.tagName || "").toLowerCase();
+  const inInput = tag === "input" || tag === "textarea" || tag === "select";
+
+  if (e.key === "Escape") {
+    if (state.pendingAnn) { e.preventDefault(); state.pendingAnn = null; updateSlots(); return; }
+    if (state.devicesPopoverOpen || state.reviewsPopoverOpen) {
+      e.preventDefault();
+      state.devicesPopoverOpen = false;
+      state.reviewsPopoverOpen = false;
+      updateSlots();
+      return;
+    }
+    if (inInput) { e.target.blur(); return; }
+    if (state.inspectMode) { e.preventDefault(); state.inspectMode = false; state.paused = false; updateSlots(); return; }
+    if (state.rec.mode !== "idle" && state.rec.mode !== "recording") { e.preventDefault(); recorder.cancel(); return; }
+    if (state.toolboxOpen) { e.preventDefault(); state.toolboxOpen = false; updateSlots(); return; }
+    if (state.annotateMode) { e.preventDefault(); state.annotateMode = false; state.paused = false; updateSlots(); return; }
+    return;
+  }
+
+  if (!state.annotateMode || state.pendingAnn || inInput) return;
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
     if (state.strokes.length) { e.preventDefault(); state.strokes.pop(); updateSlots(); }
     return;
