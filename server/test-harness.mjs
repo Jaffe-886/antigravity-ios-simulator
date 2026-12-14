@@ -74,7 +74,7 @@ const HARNESS_HTML = `<!doctype html>
     .bar { display: flex; align-items: center; gap: 8px; padding: 8px 14px; background: #141821; border-bottom: 1px solid rgba(255,255,255,0.08); font-size: 12px; }
     .bar button { background: #232a3b; color: #e2e8f0; border: 1px solid rgba(255,255,255,0.12); border-radius: 6px; padding: 4px 10px; cursor: pointer; font-size: 11.5px; }
     .bar button.active { background: #3b82f6; border-color: #3b82f6; color: #fff; }
-    .viewport-wrap { flex: 1; display: flex; justify-content: center; align-items: stretch; padding: 14px; overflow: hidden; }
+    .viewport-wrap { flex: 1; display: flex; justify-content: center; align-items: stretch; gap: 14px; padding: 14px; overflow: hidden; }
     iframe { height: 100%; width: 460px; border: 1px solid rgba(255,255,255,0.14); border-radius: 12px; background: #0e1015; transition: width 160ms ease; }
     #log { margin-left: auto; color: #94a3b8; font-size: 11px; max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   </style>
@@ -85,10 +85,11 @@ const HARNESS_HTML = `<!doctype html>
     <button data-w="420" class="active">窄侧边栏 (420px)</button>
     <button data-w="620">中栏 (620px)</button>
     <button data-w="960">宽屏 (960px)</button>
+    <button id="btn-dual">开启双项目窗口并排</button>
     <button id="btn-theme">切亮色主题</button>
     <span id="log">等待 iframe 握手...</span>
   </div>
-  <div class="viewport-wrap">
+  <div id="vp-wrap" class="viewport-wrap">
     <iframe id="app-frame" src="/app.html"></iframe>
   </div>
   <script>
@@ -129,10 +130,11 @@ const HARNESS_HTML = `<!doctype html>
 
     window.addEventListener("message", async (event) => {
       const msg = event.data;
-      if (!msg || msg.jsonrpc !== "2.0") return;
+      const srcWin = event.source || frame.contentWindow;
+      if (!msg || msg.jsonrpc !== "2.0" || !srcWin) return;
 
-      const reply = (result) => frame.contentWindow.postMessage({ jsonrpc: "2.0", id: msg.id, result }, "*");
-      const replyErr = (message) => frame.contentWindow.postMessage({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message } }, "*");
+      const reply = (result) => srcWin.postMessage({ jsonrpc: "2.0", id: msg.id, result }, "*");
+      const replyErr = (message) => srcWin.postMessage({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message } }, "*");
 
       if (msg.method === "ui/initialize") {
         logEl.textContent = "Handshake OK (ui/initialize)";
@@ -146,13 +148,12 @@ const HARNESS_HTML = `<!doctype html>
       }
 
       if (msg.method === "ui/notifications/initialized") {
-        // 模拟宿主触发 open_simulator 并将初始结果下发给前端
         const res = await fetch("/rpc", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ name: "open_simulator", arguments: { autoBoot: false } }),
         }).then((r) => r.json());
-        frame.contentWindow.postMessage({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: res.result }, "*");
+        srcWin.postMessage({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: res.result }, "*");
         logEl.textContent = "已推送 open_simulator 初始快照";
         return;
       }
@@ -183,14 +184,33 @@ const HARNESS_HTML = `<!doctype html>
       btn.onclick = () => {
         document.querySelectorAll("[data-w]").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
-        frame.style.width = btn.dataset.w + "px";
+        document.querySelectorAll("iframe").forEach((f) => (f.style.width = btn.dataset.w + "px"));
       };
     });
+
+    document.getElementById("btn-dual").onclick = (e) => {
+      const existing = document.getElementById("app-frame-2");
+      if (existing) {
+        existing.remove();
+        e.target.classList.remove("active");
+        e.target.textContent = "开启双项目窗口并排";
+      } else {
+        const f2 = document.createElement("iframe");
+        f2.id = "app-frame-2";
+        f2.src = "/app.html";
+        f2.style.width = frame.style.width || "420px";
+        document.getElementById("vp-wrap").appendChild(f2);
+        e.target.classList.add("active");
+        e.target.textContent = "关闭第二窗口";
+      }
+    };
 
     document.getElementById("btn-theme").onclick = (e) => {
       theme = theme === "dark" ? "light" : "dark";
       e.target.textContent = theme === "dark" ? "切亮色主题" : "切暗色主题";
-      frame.contentWindow.postMessage({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: getHostContext() }, "*");
+      document.querySelectorAll("iframe").forEach((f) => {
+        f.contentWindow?.postMessage({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: getHostContext() }, "*");
+      });
     };
   </script>
 </body>

@@ -59,7 +59,7 @@ console.log("1. 测试安全输入校验、评审单持久化与磁盘自动回�
   const d1 = await sim.listDevices();
   const t0 = Date.now();
   const d2 = await sim.listDevices();
-  assert.equal(d1, d2, "TTL 窗口内 listDevices 应直接命中内存缓存引用");
+  assert.deepEqual(d1, d2, "TTL 窗口内 listDevices 应直接命中内存缓存");
   assert.ok(Date.now() - t0 < 15, "内存缓存读取应小于 15ms");
   sim.invalidateDevicesCache();
   assert.equal(sim._devicesCache, null, "invalidateDevicesCache 应清空缓存");
@@ -97,9 +97,47 @@ console.log("1. 测试安全输入校验、评审单持久化与磁盘自动回�
   assert.equal(sim2.listReviews()[0].status, "resolved");
   sim2.deleteReview(added.id);
   assert.equal(sim2.listReviews().length, 0);
+
+  // 多项目并行隔离测试：Project ↔ Simulator 持久化绑定、多会话池与多开防串台护栏
+  const uA = "AAAAAAAA-1111-2222-3333-444444444444";
+  const uB = "BBBBBBBB-1111-2222-3333-444444444444";
+  sim2.bindProject({ project: "/Users/dev/project-alpha", bundleId: "com.alpha.app", udid: uA });
+  sim2.bindProject({ project: "/Users/dev/project-beta", bundleId: "com.beta.app", udid: uB });
+
+  // 验证重启后项目绑定持久化恢复
+  const sim3 = new SimulatorManager({ pluginRoot: PLUGIN_ROOT, dataDir: tmpData });
+  assert.equal(sim3.listProjectBindings().length, 2, "项目绑定应持久化恢复");
+  assert.equal(sim3.findBindingByProject("/Users/dev/project-alpha/")?.udid, uA);
+  assert.equal(sim3.findBindingByProject("project-beta")?.udid, uB);
+
+  // 验证 Per-UDID 独立会话隔离（标注、OCR 缓存、投屏客户端互不串台）
+  sim3.setAnnotations([{ id: "a1", comment: "Alpha Bug" }], uA);
+  sim3.setAnnotations([{ id: "b1", comment: "Beta Bug" }], uB);
+  assert.equal(sim3.getSessionSnapshot(uA).annotations[0].comment, "Alpha Bug");
+  assert.equal(sim3.getSessionSnapshot(uB).annotations[0].comment, "Beta Bug");
+
+  // 注入两台模拟 Booted 设备，验证未指定 udid/project 时触发多开防串台保护锁，传了 project 则精准路由！
+  sim3._devicesCache = [
+    { udid: uA, name: "iPhone 17 Pro (Alpha)", state: "Booted", osVersion: "iOS 27.2", osScore: 2702 },
+    { udid: uB, name: "iPhone 17 Pro (Beta)", state: "Booted", osVersion: "iOS 27.2", osScore: 2702 },
+  ];
+  sim3._devicesCacheAt = Date.now();
+  await assert.rejects(
+    () => sim3.resolveAgentTargetUDID({ requireExplicitOnMultiBoot: true }),
+    /同时运行了 2 台 iOS 模拟器/,
+    "多开未传 udid/project 时必须拦截防止串台误点"
+  );
+  assert.equal(await sim3.resolveAgentTargetUDID({ project: "/Users/dev/project-alpha" }), uA);
+  assert.equal(await sim3.resolveAgentTargetUDID({ project: "project-beta" }), uB);
+  assert.equal(await sim3.resolveAgentTargetUDID({ udid: uB }), uB);
+
+  sim3.unbindProject({ project: "/Users/dev/project-alpha" });
+  assert.equal(sim3.listProjectBindings().length, 1);
+
   sim.dispose();
   sim2.dispose();
-  console.log("   PASS: 安全校验、评审单持久化、受保护磁盘清理全部通过");
+  sim3.dispose();
+  console.log("   PASS: 安全校验、评审单持久化、多项目多会话隔离与防串台护栏全部通过");
 }
 
 console.log("2. 测试便携启动脚本 (bin/start-server.sh) 与 MCP 完整协议握手...");

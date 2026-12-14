@@ -254,6 +254,7 @@ export function createRecorderController({ state, getCanvas, callTool, showToast
       return [
         `### iOS Simulator 框选录屏分析`,
         `- **设备**: ${m.deviceName || "iOS Simulator"} (${m.pointWidth || "?"}×${m.pointHeight || "?"} pt @${m.scale || 3}x)`,
+        m.deviceUDID ? `- **目标模拟器 UDID**: \`${m.deviceUDID}\`（多开并行时请在工具中传此 \`udid\`）` : "",
         `- **录制时长**: ${state.rec.elapsedSec.toFixed(1)} 秒`,
         r ? `- **框选区域**: (${r.x}, ${r.y}, ${r.w}×${r.h} pt)` : "",
         state.rec.note ? `- **问题描述**: ${state.rec.note}` : "",

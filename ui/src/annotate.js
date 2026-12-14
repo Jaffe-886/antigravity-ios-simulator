@@ -148,6 +148,7 @@ export function buildPagesMarkdown(pages) {
     lines.push(
       `#### 页面 ${p.pageIndex}（${p.deviceName || "iOS Simulator"} · ${pw}×${ph} pt @${p.scale || 3}x · ${p.appearance || "light"}）`
     );
+    if (p.deviceUDID) lines.push(`- 目标模拟器 UDID：\`${p.deviceUDID}\`（多开并行时请在工具中传此 \`udid\`）`);
     if (p.savedPath) lines.push(`- 标注截图：\`${p.savedPath}\``);
     for (const ann of p.items || []) {
       const ptX = Math.round(ann.x * pw);

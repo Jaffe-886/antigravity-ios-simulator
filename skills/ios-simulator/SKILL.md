@@ -28,7 +28,17 @@ description: >-
    - 多开模拟器或本机内存紧张时，调用 `sim_slim(enable: true)` 可一键禁用 ~170 个无关后台服务（内存占用最高直降约 78%），支持 `exceptCategories` 保留指定服务或 `enable: false` 一键恢复原厂。
    - `sim_appearance` 一键切换 `light` / `dark` 验证主题适配；`sim_open_url` 测试 Deep Link；`sim_app_control` 管理 App。
 
-## 3. 处理用户的 UI 标注反馈
+## 3. 多项目同时开发与防串台规范（关键）
+当本机同时打开两个或多个 iOS 项目并开启了 `≥ 2` 台模拟器时：
+1. **先锁定当前项目的专属模拟器**：
+   - 调用 `sim_list_devices` 查看已启动设备及其 `绑定项目` / `窗口投屏中` 状态；
+   - 若已有闲置模拟器，调用 `sim_bind_project(action: "bind", project: "<当前工作区路径>", udid: "<UDID>")` 绑定；
+   - 若当前运行中的模拟器正被另一个项目占用，直接调用 `sim_bind_project(action: "create", project: "<当前工作区路径>", newDeviceName: "iPhone · <项目名>")`，一键新建一台开机即瘦身（~0.9GB）的独立模拟器并自动绑定。
+2. **后续所有工具调用传入 `project` 或 `udid`**：
+   - 在 `sim_tap`、`sim_swipe`、`sim_type`、`sim_screenshot`、`sim_inspect_screen`、`sim_batch` 等工具中始终传入 `project`（或 `udid`），确保多窗口并行 100% 物理隔离不误点。
+   - 若用户从面板发送了 UI 标注或录屏反馈，请直接优先使用反馈文本中附带的 `目标模拟器 UDID`。
+
+## 4. 处理用户的 UI 标注反馈
 当用户在面板的「标注模式」中圈选问题并点击「附着上下文」或「发给 AI 修复」时，你会收到：
 - 带编号的逻辑点坐标描述（如 `[#1] 区域 (x, y, w×h pt)`）
 - 一张合成了彩色编号框的标注截图（`sim://screenshot/...` 或本地图片路径）

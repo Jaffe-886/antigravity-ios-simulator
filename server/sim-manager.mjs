@@ -1,5 +1,8 @@
 // sim-manager.mjs
-// 核心模拟器管理器：负责原生 helper 编译缓存、CoreSimulator 帧流、HID 输入、simctl 调试工具箱以及本地 WebSocket 实时流服务
+// 核心模拟器管理器（多项目并行 · Per-UDID 多会话隔离版）：
+// 1. 按 UDID 池化管理独立的 sim-capture / sim-input 进程与 WebSocket 订阅者，支持多个项目窗口同时 60fps 独立投屏与操控不同模拟器
+// 2. 支持 Project ↔ Simulator 持久化绑定与多开防串台护栏，杜绝不同窗口的 AI Agent 互相抢占误点
+// 3. 支持一键新建项目专属模拟器（首次开机前预写入极速瘦身规则，开机即享 ~0.9GB 超低内存）
 
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -40,15 +43,18 @@ export function resolveSwipePreset(preset) {
   return SWIPE_PRESETS[preset] || null;
 }
 
+export function normalizeProjectKey(project) {
+  const raw = String(project || "").trim().replace(/\/+$/, "");
+  return raw;
+}
+
 // ASCII 字符到 USB HID Usage Code 的映射表（用于 sim_type 文本输入）
 const ASCII_TO_HID = (() => {
   const map = new Map();
-  // a-z -> 4..29
   for (let i = 0; i < 26; i++) {
     map.set(String.fromCharCode(97 + i), { usage: 4 + i, shift: false });
     map.set(String.fromCharCode(65 + i), { usage: 4 + i, shift: true });
   }
-  // 1-9 -> 30..38, 0 -> 39
   const digits = "1234567890";
   const shiftedDigits = "!@#$%^&*()";
   for (let i = 0; i < 10; i++) {
@@ -79,71 +85,256 @@ export class SimulatorManager {
     this.screenshotDir = path.join(this.dataDir, "screenshots");
     this.recordingDir = path.join(this.dataDir, "recordings");
     this.reviewsFile = path.join(this.dataDir, "reviews.json");
+    this.bindingsFile = path.join(this.dataDir, "project-bindings.json");
 
     fs.mkdirSync(this.binDir, { recursive: true });
     fs.mkdirSync(this.screenshotDir, { recursive: true });
     fs.mkdirSync(this.recordingDir, { recursive: true });
 
-    // 标注与截图索引必须在 _loadReviews() 之前初始化
-    this.annotations = [];
-    this.savedScreenshots = new Map(); // id -> { path, mimeType, deviceName, timestamp }
-    this.lastOcrItems = [];
-    this.accurateOcrSupported = null; // null=未探测, true=支持精准中文, false=已熔断降级 .fast
-
+    this.savedScreenshots = new Map();
+    this.accurateOcrSupported = null;
     this.reviews = this._loadReviews();
-    // 启动时自动清理过期的历史截图与录屏，防止磁盘无限膨胀
+    this.projectBindings = this._loadProjectBindings(); // { [projectKey]: { project, label, bundleId, udid, updatedAt } }
     this._pruneStorage();
 
-    // 运行时进程与帧状态
-    this.captureProc = null;
-    this.inputProc = null;
-    this.targetUDID = "";
+    // Per-UDID 独立会话池：Map<UDID, DeviceSession>
+    this.sessions = new Map();
+    this.defaultUDID = ""; // 仅在单设备或未传 UDID 的兜底展示时作为最近活跃提示
     this.quality = 0.72;
     this.maxFps = 60;
-    this.maxWidth = 0; // 0 = 原生全分辨率，由前端按实际物理视口上报
-    this.latestFrame = null; // Buffer (JPEG)
-    this.latestFrameTime = 0;
-    this.frameSeq = 0;
-    this.lastActivityNotify = 0;
+
     this._compilePromise = null;
-    this._streamingPromise = null;
-    this._inputPromise = null;
     this._devicesCache = null;
     this._devicesCacheAt = 0;
     this._listDevicesPromise = null;
     this._cachedXcodePath = "";
-    this.streamMeta = {
-      status: "idle", // idle | streaming | no-booted-device | waiting-display | error
-      deviceUDID: "",
-      deviceName: "",
-      pixelWidth: 0,
-      pixelHeight: 0,
-      pointWidth: 0,
-      pointHeight: 0,
-      scale: 3,
-      fps: 0,
-      frameBytes: 0,
-      error: "",
-    };
 
-    // 本地高速 WebSocket 桥接服务
+    // 本地高速 WebSocket 多路复用桥接服务
     this.wsToken = crypto.randomBytes(24).toString("hex");
     this.httpServer = null;
     this.wss = null;
     this.wsPort = 0;
-    this.wsClients = new Set();
-    this.idleStopTimer = null;
+    this.allWsClients = new Set();
   }
 
-  // 启动本地 127.0.0.1 WebSocket 服务
+  // ============================================================================
+  // Per-UDID 独立会话池管理
+  // ============================================================================
+
+  _normUdid(udid) {
+    const s = String(udid || "").trim();
+    return UDID_RE.test(s) ? s.toUpperCase() : "";
+  }
+
+  _getOrCreateSession(udid) {
+    const key = this._normUdid(udid);
+    if (!key) return null;
+    let sess = this.sessions.get(key);
+    if (!sess) {
+      sess = {
+        udid: key,
+        captureProc: null,
+        inputProc: null,
+        _streamingPromise: null,
+        _inputPromise: null,
+        wsClients: new Set(),
+        idleStopTimer: null,
+        quality: this.quality,
+        maxFps: this.maxFps,
+        maxWidth: 0,
+        latestFrame: null,
+        latestFrameTime: 0,
+        frameSeq: 0,
+        lastActivityNotify: 0,
+        lastOcrItems: [],
+        annotations: [],
+        lastInputLog: "",
+        streamMeta: {
+          status: "idle",
+          deviceUDID: key,
+          deviceName: "",
+          pixelWidth: 0,
+          pixelHeight: 0,
+          pointWidth: 0,
+          pointHeight: 0,
+          scale: 3,
+          fps: 0,
+          frameBytes: 0,
+          error: "",
+        },
+      };
+      this.sessions.set(key, sess);
+    }
+    return sess;
+  }
+
+  getSessionSnapshot(udid) {
+    const key = this._normUdid(udid) || this._normUdid(this.defaultUDID);
+    const sess = key ? this.sessions.get(key) : null;
+    if (sess) {
+      return {
+        streamMeta: sess.streamMeta,
+        annotations: sess.annotations,
+        latestFrame: sess.latestFrame,
+        latestFrameTime: sess.latestFrameTime,
+        frameSeq: sess.frameSeq,
+        quality: sess.quality,
+        maxFps: sess.maxFps,
+      };
+    }
+    return {
+      streamMeta: {
+        status: "idle",
+        deviceUDID: key || "",
+        deviceName: "",
+        pixelWidth: 0,
+        pixelHeight: 0,
+        pointWidth: 0,
+        pointHeight: 0,
+        scale: 3,
+        fps: 0,
+        frameBytes: 0,
+        error: "",
+      },
+      annotations: [],
+      latestFrame: null,
+      latestFrameTime: 0,
+      frameSeq: 0,
+      quality: this.quality,
+      maxFps: this.maxFps,
+    };
+  }
+
+  getViewerCount(udid) {
+    const key = this._normUdid(udid);
+    return key && this.sessions.has(key) ? this.sessions.get(key).wsClients.size : 0;
+  }
+
+  _stopSession(udid, { closeInput = true } = {}) {
+    const key = this._normUdid(udid);
+    const sess = key ? this.sessions.get(key) : null;
+    if (!sess) return;
+    if (sess.idleStopTimer) {
+      clearTimeout(sess.idleStopTimer);
+      sess.idleStopTimer = null;
+    }
+    if (sess.captureProc && !sess.captureProc.killed) {
+      try { sess.captureProc.kill("SIGTERM"); } catch {}
+    }
+    sess.captureProc = null;
+    sess.streamMeta.status = "idle";
+    sess.streamMeta.fps = 0;
+    if (closeInput) {
+      if (sess.inputProc && !sess.inputProc.killed) {
+        try { sess.inputProc.kill("SIGTERM"); } catch {}
+      }
+      sess.inputProc = null;
+    }
+  }
+
+  _scheduleSessionIdleStop(sess) {
+    if (!sess) return;
+    if (sess.idleStopTimer) clearTimeout(sess.idleStopTimer);
+    sess.idleStopTimer = setTimeout(() => {
+      if (sess.wsClients.size === 0) {
+        this._stopSession(sess.udid, { closeInput: true });
+      }
+    }, 30_000);
+  }
+
+  _cancelSessionIdleStop(sess) {
+    if (sess?.idleStopTimer) {
+      clearTimeout(sess.idleStopTimer);
+      sess.idleStopTimer = null;
+    }
+  }
+
+  // 订阅切换：每个前端面板（WebSocket）可独立切换到自己选中的模拟器 UDID，绝不干扰其他窗口的面板
+  async _subscribeClientToDevice(ws, requestedUdid) {
+    let target = this._normUdid(requestedUdid);
+    if (!target) {
+      try {
+        target = await this.resolveTargetUDID("");
+      } catch {
+        target = "";
+      }
+    }
+
+    const prevUdid = ws._subscribedUdid || "";
+    if (prevUdid && prevUdid !== target) {
+      const prevSess = this.sessions.get(prevUdid);
+      if (prevSess) {
+        prevSess.wsClients.delete(ws);
+        this._recomputeSessionMaxWidth(prevSess);
+        if (prevSess.wsClients.size === 0) {
+          this._scheduleSessionIdleStop(prevSess);
+        }
+        this._broadcastViewerCounts();
+      }
+    }
+
+    ws._subscribedUdid = target;
+    if (!target) {
+      this._sendJsonToClient(ws, {
+        type: "meta",
+        data: { status: "no-booted-device", deviceUDID: "", deviceName: "", fps: 0 },
+      });
+      return;
+    }
+
+    const sess = this._getOrCreateSession(target);
+    sess.wsClients.add(ws);
+    this._cancelSessionIdleStop(sess);
+    if (ws._viewportWidth > 0) {
+      this._recomputeSessionMaxWidth(sess);
+    }
+
+    // 立即向该面板下发该模拟器的当前元信息与最新缓存帧
+    this._sendJsonToClient(ws, { type: "meta", data: sess.streamMeta });
+    if (sess.latestFrame) {
+      ws.send(sess.latestFrame, { binary: true });
+    }
+    this._broadcastViewerCounts();
+
+    this.ensureStreaming(target).catch((err) => {
+      this._sendJsonToClient(ws, { type: "error", message: String(err?.message || err) });
+    });
+    this.ensureInput(target).catch(() => {});
+  }
+
+  _recomputeSessionMaxWidth(sess) {
+    if (!sess) return;
+    let maxClientW = 0;
+    for (const c of sess.wsClients) {
+      if ((c._viewportWidth || 0) > maxClientW) maxClientW = c._viewportWidth;
+    }
+    if (maxClientW > 0) {
+      this.setMaxWidth(maxClientW, sess.udid);
+    }
+  }
+
+  _broadcastViewerCounts() {
+    const counts = {};
+    for (const [u, s] of this.sessions.entries()) {
+      if (s.wsClients.size > 0) counts[u] = s.wsClients.size;
+    }
+    const text = JSON.stringify({ type: "viewers", counts });
+    for (const ws of this.allWsClients) {
+      if (ws.readyState === 1) ws.send(text);
+    }
+  }
+
+  // ============================================================================
+  // 本地 127.0.0.1 多路复用 WebSocket 服务
+  // ============================================================================
+
   async startBridgeServer() {
     if (this.httpServer) return { port: this.wsPort, token: this.wsToken };
 
     this.httpServer = http.createServer((req, res) => {
-      // 健康检查接口
       if (req.url === "/health") {
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true, status: this.streamMeta.status }));
+        res.end(JSON.stringify({ ok: true, activeSessions: this.sessions.size }));
         return;
       }
       res.writeHead(404);
@@ -158,35 +349,32 @@ export class SimulatorManager {
         return;
       }
 
-      this.wsClients.add(ws);
-      this._cancelIdleStop();
+      this.allWsClients.add(ws);
+      ws._subscribedUdid = "";
+      ws._viewportWidth = 0;
 
-      // 立即同步当前状态和最新帧
-      this._sendJsonToClient(ws, { type: "meta", data: this.streamMeta });
-      if (this.latestFrame) {
-        ws.send(this.latestFrame, { binary: true });
-      }
-
-      // 确保捕获进程与 HID 输入进程提前预热就绪（消除首次触控/滑动冷启动积压延迟）
-      this.ensureStreaming().catch((err) => {
-        this._sendJsonToClient(ws, { type: "error", message: String(err?.message || err) });
-      });
-      this.ensureInput().catch(() => {});
+      const initialUdid = url.searchParams.get("udid") || "";
+      this._subscribeClientToDevice(ws, initialUdid).catch(() => {});
 
       ws.on("message", async (raw) => {
         try {
           const msg = JSON.parse(raw.toString("utf8"));
           await this._handleWsMessage(ws, msg);
-        } catch {
-          // 忽略格式错误消息
-        }
+        } catch {}
       });
 
       ws.on("close", () => {
-        this.wsClients.delete(ws);
-        if (this.wsClients.size === 0) {
-          this._scheduleIdleStop();
+        this.allWsClients.delete(ws);
+        const u = ws._subscribedUdid;
+        if (u && this.sessions.has(u)) {
+          const sess = this.sessions.get(u);
+          sess.wsClients.delete(ws);
+          this._recomputeSessionMaxWidth(sess);
+          if (sess.wsClients.size === 0) {
+            this._scheduleSessionIdleStop(sess);
+          }
         }
+        this._broadcastViewerCounts();
       });
     });
 
@@ -204,28 +392,39 @@ export class SimulatorManager {
 
   async _handleWsMessage(ws, msg) {
     if (!msg || typeof msg !== "object") return;
+    if (msg.type === "subscribe") {
+      await this._subscribeClientToDevice(ws, msg.udid || "");
+      return;
+    }
+    const targetUdid = this._normUdid(msg.udid) || ws._subscribedUdid;
     if (msg.type === "input") {
-      this.notifyActivity();
-      await this.sendInput(msg.event);
+      if (targetUdid) await this.sendInput(msg.event, targetUdid);
     } else if (msg.type === "viewport" && typeof msg.width === "number") {
-      this.setMaxWidth(msg.width);
+      ws._viewportWidth = msg.width;
+      if (targetUdid && this.sessions.has(targetUdid)) {
+        this._recomputeSessionMaxWidth(this.sessions.get(targetUdid));
+      }
     } else if (msg.type === "config") {
-      if (typeof msg.quality === "number") this.setQuality(msg.quality);
-      if (typeof msg.fps === "number") this.setMaxFps(msg.fps);
+      if (typeof msg.quality === "number") this.setQuality(msg.quality, targetUdid);
+      if (typeof msg.fps === "number") this.setMaxFps(msg.fps, targetUdid);
     } else if (msg.type === "ping") {
       this._sendJsonToClient(ws, { type: "pong", ts: msg.ts });
     }
   }
 
-  // 广播 AI Agent 的操作，供右侧栏实时渲染蓝色轨迹与标签
-  broadcastAgentAction(action) {
-    this._broadcastJson({ type: "agent-action", action, ts: Date.now() });
+  // 仅向正在观看目标 UDID 的面板广播 AI 操作轨迹，绝不在其他项目的面板上串台闪烁
+  broadcastAgentAction(action, udid = "") {
+    const key = this._normUdid(udid) || this._normUdid(this.defaultUDID);
+    const sess = key ? this.sessions.get(key) : null;
+    if (!sess) return;
+    this._broadcastJsonToSession(sess, { type: "agent-action", action, ts: Date.now() });
   }
 
-  // 将逻辑点坐标或归一化坐标统一换算为 0..1 归一化比例
-  normalizeCoords({ x, y, pointX, pointY }) {
-    const pw = this.streamMeta.pointWidth || 393;
-    const ph = this.streamMeta.pointHeight || 852;
+  normalizeCoords({ x, y, pointX, pointY }, udid = "") {
+    const key = this._normUdid(udid) || this._normUdid(this.defaultUDID);
+    const meta = (key && this.sessions.get(key)?.streamMeta) || {};
+    const pw = meta.pointWidth || 393;
+    const ph = meta.pointHeight || 852;
     const nx = typeof x === "number" ? x : typeof pointX === "number" ? pointX / pw : 0.5;
     const ny = typeof y === "number" ? y : typeof pointY === "number" ? pointY / ph : 0.5;
     return {
@@ -234,18 +433,22 @@ export class SimulatorManager {
     };
   }
 
-  // 等待画面连续 quietMs 无新帧更新（转场动画/渲染稳定检测；若无帧流则 650ms 快速短路避免空等）
-  async waitSettled({ quietMs = 260, timeoutMs = 4000 } = {}) {
-    await this.ensureStreaming().catch(() => {});
+  async waitSettled({ quietMs = 260, timeoutMs = 4000, udid = "" } = {}) {
+    let target = this._normUdid(udid);
+    if (!target) {
+      try { target = await this.resolveTargetUDID(""); } catch { return { settled: false, elapsedMs: 0 }; }
+    }
+    await this.ensureStreaming(target).catch(() => {});
+    const sess = this._getOrCreateSession(target);
     const start = Date.now();
     await new Promise((r) => setTimeout(r, 120));
     while (Date.now() - start < timeoutMs) {
       const elapsed = Date.now() - start;
-      if (this.latestFrameTime === 0 && elapsed >= 650) {
+      if (sess.latestFrameTime === 0 && elapsed >= 650) {
         return { settled: false, elapsedMs: elapsed };
       }
-      const idleFor = Date.now() - this.latestFrameTime;
-      if (this.latestFrameTime > 0 && idleFor >= quietMs) {
+      const idleFor = Date.now() - sess.latestFrameTime;
+      if (sess.latestFrameTime > 0 && idleFor >= quietMs) {
         return { settled: true, elapsedMs: elapsed };
       }
       await new Promise((r) => setTimeout(r, 55));
@@ -254,44 +457,183 @@ export class SimulatorManager {
   }
 
   _sendJsonToClient(ws, payload) {
-    if (ws.readyState === 1) {
-      ws.send(JSON.stringify(payload));
-    }
+    if (ws.readyState === 1) ws.send(JSON.stringify(payload));
   }
 
-  _broadcastJson(payload) {
+  _broadcastJsonToSession(sess, payload) {
     const text = JSON.stringify(payload);
-    for (const ws of this.wsClients) {
+    for (const ws of sess.wsClients) {
       if (ws.readyState === 1) ws.send(text);
     }
   }
 
-  _broadcastFrame(jpegBuffer) {
-    for (const ws of this.wsClients) {
-      // 如果客户端缓冲积压（超过 512KB），跳过该帧以保持极低延迟
+  _broadcastFrameToSession(sess, jpegBuffer) {
+    for (const ws of sess.wsClients) {
       if (ws.readyState === 1 && ws.bufferedAmount < 512 * 1024) {
         ws.send(jpegBuffer, { binary: true });
       }
     }
   }
 
-  _scheduleIdleStop() {
-    this._cancelIdleStop();
-    this.idleStopTimer = setTimeout(() => {
-      if (this.wsClients.size === 0) {
-        this.stopCapture();
-      }
-    }, 30_000);
-  }
+  // ============================================================================
+  // Project ↔ Simulator 持久化绑定与多开防串台解析器
+  // ============================================================================
 
-  _cancelIdleStop() {
-    if (this.idleStopTimer) {
-      clearTimeout(this.idleStopTimer);
-      this.idleStopTimer = null;
+  _loadProjectBindings() {
+    try {
+      if (!fs.existsSync(this.bindingsFile)) return {};
+      const parsed = JSON.parse(fs.readFileSync(this.bindingsFile, "utf8"));
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
     }
   }
 
-  // 编译并缓存原生二进制助手（单飞锁防止并发重复编译）
+  _saveProjectBindings() {
+    try {
+      fs.writeFileSync(this.bindingsFile, JSON.stringify(this.projectBindings, null, 2), "utf8");
+    } catch {}
+  }
+
+  listProjectBindings() {
+    return Object.values(this.projectBindings);
+  }
+
+  getBoundProjectsForUdid(udid) {
+    const key = this._normUdid(udid);
+    if (!key) return [];
+    return Object.values(this.projectBindings)
+      .filter((b) => this._normUdid(b.udid) === key)
+      .map((b) => b.label || path.basename(b.project) || b.project);
+  }
+
+  bindProject({ project, bundleId = "", udid }) {
+    const pKey = normalizeProjectKey(project);
+    const normUdid = this._normUdid(udid);
+    if (!pKey) throw new Error("project 参数不能为空（请传入项目工作区路径或项目名称）");
+    if (!normUdid) throw new Error("无效的模拟器 UDID");
+    const label = path.basename(pKey) || pKey;
+    const entry = {
+      project: pKey,
+      label,
+      bundleId: String(bundleId || "").trim(),
+      udid: normUdid,
+      updatedAt: Date.now(),
+    };
+    this.projectBindings[pKey] = entry;
+    this._saveProjectBindings();
+    return entry;
+  }
+
+  unbindProject({ project = "", udid = "" } = {}) {
+    const pKey = normalizeProjectKey(project);
+    const normUdid = this._normUdid(udid);
+    let removed = 0;
+    if (pKey && this.projectBindings[pKey]) {
+      delete this.projectBindings[pKey];
+      removed += 1;
+    }
+    if (normUdid) {
+      for (const [k, v] of Object.entries(this.projectBindings)) {
+        if (this._normUdid(v.udid) === normUdid) {
+          delete this.projectBindings[k];
+          removed += 1;
+        }
+      }
+    }
+    if (removed > 0) this._saveProjectBindings();
+    return { ok: true, removed };
+  }
+
+  findBindingByProject(project) {
+    const pKey = normalizeProjectKey(project);
+    if (!pKey) return null;
+    if (this.projectBindings[pKey]) return this.projectBindings[pKey];
+    const base = path.basename(pKey).toLowerCase();
+    return (
+      Object.values(this.projectBindings).find(
+        (b) => b.project.toLowerCase() === pKey.toLowerCase() || (b.label && b.label.toLowerCase() === base)
+      ) || null
+    );
+  }
+
+  // 面向 AI Agent 的智能防串台目标解析：
+  // 1. 显式传了 udid -> 直接使用
+  // 2. 传了 project 且绑定了已启动设备 -> 自动路由到该项目专属设备（若绑定设备未启动则自动启动！）
+  // 3. 只有 1 台运行中模拟器 -> 零配置直接使用
+  // 4. 同时运行 >=2 台模拟器且未指定 udid/project -> 阻断写操作并列出各设备与绑定关系，防止跨项目串台误点！
+  async resolveAgentTargetUDID({ udid = "", project = "", requireExplicitOnMultiBoot = true } = {}) {
+    const explicit = this._normUdid(udid);
+    if (explicit) return explicit;
+
+    const devices = await this.listDevices();
+    const booted = devices.filter((d) => d.state === "Booted");
+
+    if (project) {
+      const bound = this.findBindingByProject(project);
+      if (bound) {
+        const boundUdid = this._normUdid(bound.udid);
+        const exists = devices.find((d) => this._normUdid(d.udid) === boundUdid);
+        if (exists) {
+          if (exists.state !== "Booted") {
+            await this.bootDevice(boundUdid);
+          }
+          return boundUdid;
+        }
+      }
+    }
+
+    if (booted.length === 0) {
+      throw new Error("当前没有已启动的 iOS 模拟器，请先调用 sim_boot 或 open_simulator 启动设备。");
+    }
+    if (booted.length === 1) {
+      return this._normUdid(booted[0].udid);
+    }
+
+    if (requireExplicitOnMultiBoot) {
+      const summary = booted
+        .map((d, idx) => {
+          const projs = d.boundProjects?.length ? ` · 已绑定项目: ${d.boundProjects.join(",")}` : "";
+          const views = d.viewerCount > 0 ? ` · ${d.viewerCount} 个面板投屏中` : "";
+          return `  [${idx + 1}] ${d.name} (${d.osVersion}) — udid: "${d.udid}"${projs}${views}`;
+        })
+        .join("\n");
+      throw new Error(
+        `检测到当前同时运行了 ${booted.length} 台 iOS 模拟器：\n${summary}\n` +
+        `为防止多项目并行时误操作其他项目的模拟器，请先调用 sim_bind_project(project, udid) 绑定当前项目，或在本次工具调用中显式传入 udid（或 project）。`
+      );
+    }
+
+    return this.resolveTargetUDID("");
+  }
+
+  // 内部/面板默认目标解析（优先选正在投屏或最近活跃的已启动设备）
+  async resolveTargetUDID(udid) {
+    const explicit = this._normUdid(udid);
+    if (explicit) return explicit;
+
+    const devices = await this.listDevices();
+    const booted = devices.filter((d) => d.state === "Booted");
+    if (!booted.length) {
+      throw new Error("当前没有已启动的 iOS 模拟器，请先启动一个设备。");
+    }
+    // 优先选择已有正常流输出的已启动设备，并跳过已知无显示屏的半启动设备
+    for (const d of booted) {
+      const u = this._normUdid(d.udid);
+      if (this.sessions.get(u)?.streamMeta?.status === "streaming") return u;
+    }
+    const def = this._normUdid(this.defaultUDID);
+    if (def && booted.some((d) => this._normUdid(d.udid) === def) && !this.sessions.get(def)?.hasNoDisplay) {
+      return def;
+    }
+    const healthy = booted.find((d) => !this.sessions.get(this._normUdid(d.udid))?.hasNoDisplay);
+    return this._normUdid((healthy || booted[0]).udid);
+  }
+
+  // ============================================================================
+  // 原生二进制编译缓存
+  // ============================================================================
+
   async ensureBinaries() {
     if (this._compilePromise) return this._compilePromise;
     this._compilePromise = this._doEnsureBinaries().finally(() => {
@@ -304,7 +646,6 @@ export class SimulatorManager {
     if (process.platform !== "darwin") {
       throw new Error("iOS Simulator 插件仅支持 macOS 系统。");
     }
-
     const captureSrc = path.join(this.nativeDir, "sim-capture.swift");
     const inputSrc = path.join(this.nativeDir, "sim-input.m");
     const visionSrc = path.join(this.nativeDir, "sim-vision.swift");
@@ -315,16 +656,7 @@ export class SimulatorManager {
     await this._compileIfNeeded(captureSrc, captureBin, async () => {
       await execFileAsync(
         "/usr/bin/swiftc",
-        [
-          "-O",
-          "-framework", "CoreImage",
-          "-framework", "Foundation",
-          "-framework", "IOSurface",
-          "-framework", "CoreGraphics",
-          "-framework", "ImageIO",
-          captureSrc,
-          "-o", captureBin,
-        ],
+        ["-O", "-framework", "CoreImage", "-framework", "Foundation", "-framework", "IOSurface", "-framework", "CoreGraphics", "-framework", "ImageIO", captureSrc, "-o", captureBin],
         { timeout: 60_000 }
       );
     });
@@ -332,14 +664,7 @@ export class SimulatorManager {
     await this._compileIfNeeded(inputSrc, inputBin, async () => {
       await execFileAsync(
         "/usr/bin/clang",
-        [
-          "-fobjc-arc",
-          "-O2",
-          "-framework", "Foundation",
-          "-framework", "CoreGraphics",
-          inputSrc,
-          "-o", inputBin,
-        ],
+        ["-fobjc-arc", "-O2", "-framework", "Foundation", "-framework", "CoreGraphics", inputSrc, "-o", inputBin],
         { timeout: 60_000 }
       );
     });
@@ -348,16 +673,7 @@ export class SimulatorManager {
       await this._compileIfNeeded(visionSrc, visionBin, async () => {
         await execFileAsync(
           "/usr/bin/swiftc",
-          [
-            "-O",
-            "-framework", "Vision",
-            "-framework", "CoreGraphics",
-            "-framework", "CoreText",
-            "-framework", "ImageIO",
-            "-framework", "Foundation",
-            visionSrc,
-            "-o", visionBin,
-          ],
+          ["-O", "-framework", "Vision", "-framework", "CoreGraphics", "-framework", "CoreText", "-framework", "ImageIO", "-framework", "Foundation", visionSrc, "-o", visionBin],
           { timeout: 60_000 }
         );
       });
@@ -378,7 +694,10 @@ export class SimulatorManager {
     fs.writeFileSync(hashPath, srcHash, "utf8");
   }
 
-  // 环境预检
+  // ============================================================================
+  // 设备发现、启动、一键新建专属模拟器与安全防误关管理
+  // ============================================================================
+
   async preflight() {
     const checks = {
       platform: process.platform,
@@ -425,195 +744,266 @@ export class SimulatorManager {
     return checks;
   }
 
-  // 使设备列表短缓存立即失效（在启动/关机/删除/瘦身等状态变更后调用）
   invalidateDevicesCache() {
     this._devicesCache = null;
     this._devicesCacheAt = 0;
   }
 
-  // 列出所有可用的 iOS 模拟器（带 1.5s 短 TTL 缓存与并发单飞锁，大幅降低连续工具调用的 simctl 开销）
   async listDevices({ force = false } = {}) {
     const now = Date.now();
+    let baseList = null;
     if (!force && this._devicesCache && now - this._devicesCacheAt < 1500) {
-      return this._devicesCache;
-    }
-    if (!force && this._listDevicesPromise) {
-      return this._listDevicesPromise;
-    }
-    this._listDevicesPromise = (async () => {
-      const { stdout } = await execFileAsync("/usr/bin/xcrun", ["simctl", "list", "devices", "available", "--json"], {
-        maxBuffer: 10 * 1024 * 1024,
-      });
-      const parsed = JSON.parse(stdout);
-      const list = [];
-      for (const [runtimeKey, devices] of Object.entries(parsed.devices || {})) {
-        if (!runtimeKey.includes("iOS")) continue;
-        const runtimeMatch = runtimeKey.match(/iOS[-.](\d+)[-.](\d+)/);
-        const osVersion = runtimeMatch ? `iOS ${runtimeMatch[1]}.${runtimeMatch[2]}` : runtimeKey;
-        const osMajor = runtimeMatch ? Number(runtimeMatch[1]) : 0;
-        const osMinor = runtimeMatch ? Number(runtimeMatch[2]) : 0;
-
-        for (const d of devices) {
-          if (d.isAvailable === false) continue;
-          list.push({
-            udid: d.udid,
-            name: d.name,
-            state: d.state,
-            osVersion,
-            osScore: osMajor * 100 + osMinor,
-            deviceTypeIdentifier: d.deviceTypeIdentifier || "",
+      baseList = this._devicesCache;
+    } else {
+      if (!force && this._listDevicesPromise) {
+        baseList = await this._listDevicesPromise;
+      } else {
+        this._listDevicesPromise = (async () => {
+          const { stdout } = await execFileAsync("/usr/bin/xcrun", ["simctl", "list", "devices", "available", "--json"], {
+            maxBuffer: 10 * 1024 * 1024,
           });
-        }
+          const parsed = JSON.parse(stdout);
+          const list = [];
+          for (const [runtimeKey, devices] of Object.entries(parsed.devices || {})) {
+            if (!runtimeKey.includes("iOS")) continue;
+            const runtimeMatch = runtimeKey.match(/iOS[-.](\d+)[-.](\d+)/);
+            const osVersion = runtimeMatch ? `iOS ${runtimeMatch[1]}.${runtimeMatch[2]}` : runtimeKey;
+            const osMajor = runtimeMatch ? Number(runtimeMatch[1]) : 0;
+            const osMinor = runtimeMatch ? Number(runtimeMatch[2]) : 0;
+
+            for (const d of devices) {
+              if (d.isAvailable === false) continue;
+              list.push({
+                udid: this._normUdid(d.udid) || d.udid,
+                name: d.name,
+                state: d.state,
+                osVersion,
+                osScore: osMajor * 100 + osMinor,
+                deviceTypeIdentifier: d.deviceTypeIdentifier || "",
+              });
+            }
+          }
+          list.sort((a, b) => {
+            if (a.state === "Booted" && b.state !== "Booted") return -1;
+            if (b.state === "Booted" && a.state !== "Booted") return 1;
+            if (b.osScore !== a.osScore) return b.osScore - a.osScore;
+            const aPhone = a.name.includes("iPhone") && !/Duo/i.test(a.name) ? 1 : 0;
+            const bPhone = b.name.includes("iPhone") && !/Duo/i.test(b.name) ? 1 : 0;
+            if (bPhone !== aPhone) return bPhone - aPhone;
+            return b.name.localeCompare(a.name);
+          });
+          this._devicesCache = list;
+          this._devicesCacheAt = Date.now();
+          return list;
+        })().finally(() => {
+          this._listDevicesPromise = null;
+        });
+        baseList = await this._listDevicesPromise;
       }
-      // 排序：已启动优先 > iOS 版本高优先 > iPhone Pro 优先 > 名称字典序
-      list.sort((a, b) => {
-        if (a.state === "Booted" && b.state !== "Booted") return -1;
-        if (b.state === "Booted" && a.state !== "Booted") return 1;
-        if (b.osScore !== a.osScore) return b.osScore - a.osScore;
-        const aPhone = a.name.includes("iPhone") ? 1 : 0;
-        const bPhone = b.name.includes("iPhone") ? 1 : 0;
-        if (bPhone !== aPhone) return bPhone - aPhone;
-        return b.name.localeCompare(a.name);
-      });
-      this._devicesCache = list;
-      this._devicesCacheAt = Date.now();
-      return list;
-    })().finally(() => {
-      this._listDevicesPromise = null;
-    });
-    return this._listDevicesPromise;
+    }
+
+    // 实时附加每台模拟器的多窗口投屏人数（viewerCount）与绑定的项目标签（boundProjects）
+    return baseList.map((d) => ({
+      ...d,
+      viewerCount: this.getViewerCount(d.udid),
+      boundProjects: this.getBoundProjectsForUdid(d.udid),
+    }));
   }
 
-  // 获取当前目标 UDID（若原绑定设备已关机，自动平滑切换到当前运行中的模拟器）
-  async resolveTargetUDID(udid) {
-    if (udid && UDID_RE.test(udid)) return udid;
-    const devices = await this.listDevices();
-    const booted = devices.filter((d) => d.state === "Booted");
-    if (!booted.length) {
-      throw new Error("当前没有已启动的 iOS 模拟器，请先启动一个设备。");
+  // 一键新建项目专属模拟器（支持首次开机前预写入极速瘦身规则，开机即享 ~0.9GB 超低内存！）
+  async createDevice({ name = "", deviceTypeId = "", runtimeId = "", preSlim = true, boot = true, project = "" } = {}) {
+    const cleanName = String(name || "").trim() || `iPhone · 项目 ${new Date().toTimeString().slice(0, 5)}`;
+
+    // 自动探测最新可用 iOS Runtime 与旗舰 iPhone 机型
+    let resolvedRuntime = runtimeId;
+    let resolvedType = deviceTypeId;
+    if (!resolvedRuntime || !resolvedType) {
+      const { stdout } = await this._simctl(["list", "devicetypes", "runtimes", "--json"], { timeout: 15_000 });
+      const info = JSON.parse(stdout);
+      if (!resolvedRuntime) {
+        const iosRuntimes = (info.runtimes || [])
+          .filter((r) => r.isAvailable !== false && (String(r.platform || "").includes("iOS") || String(r.name || "").includes("iOS")))
+          .sort((a, b) => String(b.version || b.name).localeCompare(String(a.version || a.name), undefined, { numeric: true }));
+        if (!iosRuntimes.length) throw new Error("未找到可用的 iOS Runtime，请先在 Xcode 中安装。");
+        resolvedRuntime = iosRuntimes[0].identifier;
+      }
+      if (!resolvedType) {
+        const iphoneTypes = (info.devicetypes || []).filter(
+          (t) => String(t.productFamily || t.name || "").includes("iPhone") && !/Duo|Fold/i.test(t.name || "")
+        );
+        // 优先选择带 Pro（非 Max）的主流开发机型，兼顾视野与渲染性能
+        const pro =
+          iphoneTypes.filter((t) => /iPhone\s+\d+\s+Pro$/i.test(t.name)).pop() ||
+          iphoneTypes.filter((t) => /iPhone\s+\d+$/i.test(t.name)).pop() ||
+          iphoneTypes[iphoneTypes.length - 1];
+        if (!pro) throw new Error("未找到可用的 iPhone 设备机型定义。");
+        resolvedType = pro.identifier;
+      }
     }
-    if (this.targetUDID && booted.some((d) => d.udid === this.targetUDID)) {
-      return this.targetUDID;
+
+    const { stdout } = await this._simctl(["create", cleanName, resolvedType, resolvedRuntime], { timeout: 25_000 });
+    const newUdid = this._normUdid(stdout.trim());
+    if (!newUdid) {
+      throw new Error(`创建模拟器失败，未返回有效 UDID: ${stdout}`);
     }
-    if (this.streamMeta.deviceUDID && booted.some((d) => d.udid === this.streamMeta.deviceUDID)) {
-      return this.streamMeta.deviceUDID;
+
+    // 首次开机前预写入 disabled.plist：第一次启动即跳过 ~170 个无关后台服务，无需二次重启！
+    if (preSlim) {
+      const managed = [...getAllManagedLabels()];
+      const desired = computeDesiredDisabled([]);
+      const toDisable = managed.filter((l) => desired.has(l));
+      const toEnable = managed.filter((l) => !desired.has(l));
+      writeDisabledStore(newUdid, toDisable, toEnable);
     }
-    // 原绑定设备已关机或不存在，自动切换到当前活跃的已启动设备并同步给原生助手
-    const next = booted[0].udid;
-    await this.selectDevice(next);
-    return next;
+
+    if (project) {
+      this.bindProject({ project, udid: newUdid });
+    }
+
+    this.invalidateDevicesCache();
+    let device = { udid: newUdid, name: cleanName, state: "Shutdown" };
+    if (boot) {
+      device = await this.bootDevice(newUdid);
+    } else {
+      const all = await this.listDevices({ force: true });
+      device = all.find((d) => d.udid === newUdid) || device;
+    }
+    return { ok: true, udid: newUdid, preSlim, device };
   }
 
-  // 启动指定模拟器，不传则智能选择一台启动
-  async bootDevice(udid) {
-    let target = udid;
-    if (!target || !UDID_RE.test(target)) {
+  async bootDevice(udid, { avoidBusy = false } = {}) {
+    let target = this._normUdid(udid);
+    if (!target) {
       const devices = await this.listDevices();
-      const booted = devices.find((d) => d.state === "Booted");
-      if (booted) {
-        await this.selectDevice(booted.udid);
-        return booted;
+      // 若不希望抢占已有繁忙设备（avoidBusy），优先挑未被其他窗口投屏/未绑定的设备
+      const freeBooted = devices.find(
+        (d) => d.state === "Booted" && (!avoidBusy || (d.viewerCount === 0 && (!d.boundProjects || d.boundProjects.length === 0)))
+      );
+      if (freeBooted) {
+        this.defaultUDID = freeBooted.udid;
+        return freeBooted;
       }
+      const candidates = avoidBusy
+        ? devices.filter((d) => d.state !== "Booted" && (!d.boundProjects || d.boundProjects.length === 0))
+        : devices;
+      const pool = candidates.length ? candidates : devices;
       const preferred =
-        devices.find((d) => /iPhone\s+\d+\s+Pro$/i.test(d.name)) ||
-        devices.find((d) => /iPhone/i.test(d.name)) ||
-        devices[0];
+        pool.find((d) => /iPhone\s+\d+\s+Pro$/i.test(d.name)) ||
+        pool.find((d) => /iPhone/i.test(d.name) && !/Duo/i.test(d.name)) ||
+        pool[0];
       if (!preferred) throw new Error("没有找到可用的 iOS 模拟器设备。");
-      target = preferred.udid;
+      target = this._normUdid(preferred.udid);
     }
 
     try {
       await execFileAsync("/usr/bin/xcrun", ["simctl", "boot", target], { timeout: 30_000 });
     } catch (err) {
       const msg = String(err?.stderr || err?.message || "");
-      // 已经处于 Booted 状态忽略报错
       if (!msg.includes("Booted")) throw err;
     }
 
-    await this.selectDevice(target);
+    this.defaultUDID = target;
     this.invalidateDevicesCache();
     const devices = await this.listDevices({ force: true });
     return devices.find((d) => d.udid === target) || { udid: target, state: "Booted" };
   }
 
+  async selectDevice(udid) {
+    const key = this._normUdid(udid);
+    if (!key) return;
+    this.defaultUDID = key;
+  }
+
   async shutdownDevice(udid) {
     const target = await this.resolveTargetUDID(udid);
+    this._stopSession(target, { closeInput: true });
     await execFileAsync("/usr/bin/xcrun", ["simctl", "shutdown", target], { timeout: 20_000 });
     this.invalidateDevicesCache();
-    if (this.targetUDID === target) {
-      this.targetUDID = "";
-    }
+    if (this.defaultUDID === target) this.defaultUDID = "";
     return { ok: true, udid: target };
   }
 
-  // 一键关闭除指定 UDID 之外的所有运行中模拟器
-  async shutdownOtherDevices(keepUdid) {
+  // 一键关闭闲置模拟器：自动保护当前面板设备以及正在被其他项目窗口实时投屏的模拟器！
+  async shutdownOtherDevices(keepUdid, { forceCloseActiveViewers = false } = {}) {
     const devices = await this.listDevices({ force: true });
     const booted = devices.filter((d) => d.state === "Booted");
-    const keep = keepUdid && UDID_RE.test(keepUdid) ? keepUdid : (this.streamMeta.deviceUDID || booted[0]?.udid || "");
+    const keep = this._normUdid(keepUdid) || this._normUdid(this.defaultUDID) || this._normUdid(booted[0]?.udid || "");
     const closed = [];
+    const protectedDevices = [];
+
     for (const d of booted) {
-      if (d.udid === keep) continue;
+      const u = this._normUdid(d.udid);
+      if (u === keep) continue;
+      if (!forceCloseActiveViewers && this.getViewerCount(u) > 0) {
+        protectedDevices.push({ udid: u, name: d.name, viewerCount: this.getViewerCount(u) });
+        continue;
+      }
       try {
-        await execFileAsync("/usr/bin/xcrun", ["simctl", "shutdown", d.udid], { timeout: 20_000 });
-        closed.push({ udid: d.udid, name: d.name });
-      } catch {
-        // 忽略单个设备关闭失败
+        this._stopSession(u, { closeInput: true });
+        await execFileAsync("/usr/bin/xcrun", ["simctl", "shutdown", u], { timeout: 20_000 });
+        closed.push({ udid: u, name: d.name });
+      } catch {}
+    }
+    this.invalidateDevicesCache();
+    return { ok: true, kept: keep, closed, protectedDevices };
+  }
+
+  async deleteDevice(udid) {
+    const target = this._normUdid(udid);
+    if (!target) throw new Error("无效的模拟器 UDID");
+    this._stopSession(target, { closeInput: true });
+    this.sessions.delete(target);
+    this.unbindProject({ udid: target });
+    try {
+      await execFileAsync("/usr/bin/xcrun", ["simctl", "shutdown", target], { timeout: 15_000 });
+    } catch {}
+    await execFileAsync("/usr/bin/xcrun", ["simctl", "delete", target], { timeout: 20_000 });
+    this.invalidateDevicesCache();
+    if (this.defaultUDID === target) this.defaultUDID = "";
+    return { ok: true, deleted: target };
+  }
+
+  // 刷新指定模拟器的捕获与输入连接（绝不中断其他项目窗口正在运行的模拟器会话）
+  async refreshConnection({ hardReboot = false, udid = "" } = {}) {
+    let target = this._normUdid(udid);
+    if (!target) {
+      try { target = await this.resolveTargetUDID(""); } catch { target = ""; }
+    }
+
+    if (target) {
+      this._stopSession(target, { closeInput: true });
+      const sess = this.sessions.get(target);
+      if (sess) {
+        sess.latestFrame = null;
+        sess.frameSeq = 0;
       }
     }
-    this.invalidateDevicesCache();
-    return { ok: true, kept: keep, closed };
-  }
 
-  // 彻底删除指定模拟器（先关机再 simctl delete）
-  async deleteDevice(udid) {
-    if (!udid || !UDID_RE.test(udid)) {
-      throw new Error("无效的模拟器 UDID");
-    }
-    try {
-      await execFileAsync("/usr/bin/xcrun", ["simctl", "shutdown", udid], { timeout: 15_000 });
-    } catch {
-      // 已关机时忽略
-    }
-    await execFileAsync("/usr/bin/xcrun", ["simctl", "delete", udid], { timeout: 20_000 });
-    this.invalidateDevicesCache();
-    if (this.targetUDID === udid) {
-      this.targetUDID = "";
-    }
-    return { ok: true, deleted: udid };
-  }
-
-  // 刷新/恢复连接：重启 capture 与 input 助手；可选 hardReboot 强制重启假死的模拟器
-  async refreshConnection({ hardReboot = false, udid = "" } = {}) {
-    this.stopCapture();
-    if (this.inputProc && !this.inputProc.killed) {
-      try { this.inputProc.kill("SIGTERM"); } catch {}
-    }
-    this.inputProc = null;
-    this.latestFrame = null;
-    this.frameSeq = 0;
-
-    let target = udid;
     if (hardReboot) {
       try {
-        target = await this.resolveTargetUDID(udid);
+        if (!target) target = await this.resolveTargetUDID("");
         await execFileAsync("/usr/bin/xcrun", ["simctl", "shutdown", target], { timeout: 20_000 }).catch(() => {});
         await new Promise((r) => setTimeout(r, 600));
-        await this.bootDevice(target);
+        const booted = await this.bootDevice(target);
+        target = this._normUdid(booted.udid);
       } catch {
-        // 若当前没有运行中设备则尝试自动启动一台
-        await this.bootDevice("").catch(() => {});
+        const booted = await this.bootDevice("").catch(() => null);
+        target = this._normUdid(booted?.udid || "");
       }
-    } else if (target && UDID_RE.test(target)) {
-      this.targetUDID = target;
     }
 
     this.invalidateDevicesCache();
-    await this.ensureStreaming().catch(() => {});
-    return { ok: true, hardReboot, target: this.targetUDID || this.streamMeta.deviceUDID };
+    if (target) {
+      await this.ensureStreaming(target).catch(() => {});
+      await this.ensureInput(target).catch(() => {});
+    }
+    return { ok: true, hardReboot, target };
   }
 
-  // 查询当前模拟器的瘦身状态与实时进程/内存统计
+  // ============================================================================
+  // 极速瘦身、录屏与跨页评审单
+  // ============================================================================
+
   async getSlimInfo(udid) {
     try {
       const target = await this.resolveTargetUDID(udid);
@@ -633,18 +1023,13 @@ export class SimulatorManager {
     }
   }
 
-  // 一键开启极速瘦身或恢复原厂（原子写入 disabled.plist 并重启生效）
   async setSlimMode({ udid = "", enable = true, exceptCategories = [], reboot = true } = {}) {
     const target = await this.resolveTargetUDID(udid);
     const { inputBin } = await this.ensureBinaries().catch(() => ({ inputBin: path.join(this.binDir, "sim-input") }));
     const beforeStats = await measureSimulatorStats(target, inputBin);
 
     if (reboot) {
-      this.stopCapture();
-      if (this.inputProc && !this.inputProc.killed) {
-        try { this.inputProc.kill("SIGTERM"); } catch {}
-      }
-      this.inputProc = null;
+      this._stopSession(target, { closeInput: true });
       await this._simctl(["shutdown", target], { timeout: 20_000 }).catch(() => {});
       await new Promise((r) => setTimeout(r, 500));
     }
@@ -662,23 +1047,15 @@ export class SimulatorManager {
     if (reboot) {
       await this.bootDevice(target);
       this.invalidateDevicesCache();
-      await this.ensureStreaming().catch(() => {});
+      await this.ensureStreaming(target).catch(() => {});
       await new Promise((r) => setTimeout(r, 1500));
     }
 
     const status = getSlimStatus(target);
     const afterStats = await measureSimulatorStats(target, inputBin);
-    return {
-      ok: true,
-      enable,
-      udid: target,
-      status,
-      beforeStats,
-      afterStats,
-    };
+    return { ok: true, enable, udid: target, status, beforeStats, afterStats };
   }
 
-  // 保存前端录制的视频文件与 AI 时序分镜大图
   saveRecording({ storyboardDataUrl, videoBase64, videoMimeType = "video/webm", meta = {} }) {
     const id = `rec-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
     let storyboard = null;
@@ -710,25 +1087,14 @@ export class SimulatorManager {
       fs.writeFileSync(videoPath, Buffer.from(videoBase64, "base64"));
     }
 
-    return {
-      ok: true,
-      id,
-      storyboard,
-      videoPath,
-      meta,
-    };
+    return { ok: true, id, storyboard, videoPath, meta };
   }
-
-  // ============================================================================
-  // 跨页面 UI 评审清单持久化
-  // ============================================================================
 
   _loadReviews() {
     try {
       if (!fs.existsSync(this.reviewsFile)) return [];
       const parsed = JSON.parse(fs.readFileSync(this.reviewsFile, "utf8"));
       if (!Array.isArray(parsed)) return [];
-      // 恢复已保存截图到资源映射表，确保重启后 AI 仍可通过 sim://screenshot/{id} 读取
       for (const r of parsed) {
         if (r.imageId && r.imagePath && fs.existsSync(r.imagePath)) {
           this.savedScreenshots.set(r.imageId, {
@@ -749,16 +1115,14 @@ export class SimulatorManager {
   _saveReviews() {
     try {
       fs.writeFileSync(this.reviewsFile, JSON.stringify(this.reviews, null, 2), "utf8");
-    } catch {
-      // 忽略写入异常
-    }
+    } catch {}
   }
 
   listReviews() {
     return this.reviews;
   }
 
-  addReview({ title, imageDataUrl, thumbDataUrl = "", items = [], strokeCount = 0, deviceName = "", appearance = "light" }) {
+  addReview({ title, imageDataUrl, thumbDataUrl = "", items = [], strokeCount = 0, deviceName = "", deviceUDID = "", appearance = "light" }) {
     let imageId = "";
     let imagePath = "";
     let imageUri = "";
@@ -774,9 +1138,10 @@ export class SimulatorManager {
     const entry = {
       id: `rev-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`,
       title: title || items[0]?.comment?.slice(0, 24) || `页面评审 (${items.length} 处标注)`,
-      status: "open", // open | resolved
+      status: "open",
       createdAt: Date.now(),
-      deviceName: deviceName || this.streamMeta.deviceName || "iOS Simulator",
+      deviceName: deviceName || "iOS Simulator",
+      deviceUDID: this._normUdid(deviceUDID),
       appearance,
       strokeCount,
       items,
@@ -811,7 +1176,16 @@ export class SimulatorManager {
     return { ok: true };
   }
 
-  // 执行 sim-vision：首次自动 2.5s 熔断探测 --accurate 中文高精度模式，不可用则永久降级 .fast（300ms）
+  setAnnotations(annotations, udid = "") {
+    const key = this._normUdid(udid) || this._normUdid(this.defaultUDID);
+    const sess = key ? this._getOrCreateSession(key) : null;
+    if (sess) sess.annotations = Array.isArray(annotations) ? annotations : [];
+  }
+
+  // ============================================================================
+  // Vision OCR 与 UI 元素检测（按会话隔离 lastOcrItems，防止两个项目的 @t1 引用串台！）
+  // ============================================================================
+
   async _execVision(visionBin, baseArgs) {
     if (this.accurateOcrSupported !== false) {
       try {
@@ -832,18 +1206,19 @@ export class SimulatorManager {
     return JSON.parse(stdout);
   }
 
-  // 使用 macOS 原生 Vision OCR 识别屏幕元素，并可选生成 Set-of-Mark (@t1/@t2) 与坐标网格标注图
   async inspectScreen(udid, { som = false, grid = false, useLiveFrame = true } = {}) {
+    const target = await this.resolveTargetUDID(udid);
+    const sess = this._getOrCreateSession(target);
     const { visionBin } = await this.ensureBinaries();
     let imgPath = "";
     let cleanupTmp = false;
 
-    if (useLiveFrame && this.latestFrame && Date.now() - this.latestFrameTime < 3000) {
-      imgPath = path.join(this.screenshotDir, `ocr-live-${Date.now()}.jpg`);
-      fs.writeFileSync(imgPath, this.latestFrame);
+    if (useLiveFrame && sess.latestFrame && Date.now() - sess.latestFrameTime < 3000) {
+      imgPath = path.join(this.screenshotDir, `ocr-live-${target.slice(0, 8)}-${Date.now()}.jpg`);
+      fs.writeFileSync(imgPath, sess.latestFrame);
       cleanupTmp = true;
     } else {
-      const shot = await this.takeScreenshot(udid, { format: "jpeg" });
+      const shot = await this.takeScreenshot(target, { format: "jpeg" });
       imgPath = shot.path;
     }
 
@@ -861,7 +1236,7 @@ export class SimulatorManager {
     try {
       const parsed = await this._execVision(visionBin, args);
       const items = Array.isArray(parsed.items) ? parsed.items : [];
-      this.lastOcrItems = items;
+      sess.lastOcrItems = items;
 
       let overlayBase64 = "";
       if (outOverlayPath && fs.existsSync(outOverlayPath)) {
@@ -869,6 +1244,7 @@ export class SimulatorManager {
       }
 
       return {
+        udid: target,
         items,
         ocrMode: parsed.ocrMode || "fast",
         width: parsed.width || 0,
@@ -884,31 +1260,33 @@ export class SimulatorManager {
     }
   }
 
-  // 主动审查元素：结合视觉矩形检测与文字框，返回可供悬停吸附高亮的 UI 元素列表
   async inspectUIElements(udid) {
+    const target = await this.resolveTargetUDID(udid);
+    const sess = this._getOrCreateSession(target);
     const { visionBin } = await this.ensureBinaries();
     let imgPath = "";
     let cleanupTmp = false;
 
-    if (this.latestFrame && Date.now() - this.latestFrameTime < 4000) {
-      imgPath = path.join(this.screenshotDir, `elem-live-${Date.now()}.jpg`);
-      fs.writeFileSync(imgPath, this.latestFrame);
+    if (sess.latestFrame && Date.now() - sess.latestFrameTime < 4000) {
+      imgPath = path.join(this.screenshotDir, `elem-live-${target.slice(0, 8)}-${Date.now()}.jpg`);
+      fs.writeFileSync(imgPath, sess.latestFrame);
       cleanupTmp = true;
     } else {
-      const shot = await this.takeScreenshot(udid, { format: "jpeg" });
+      const shot = await this.takeScreenshot(target, { format: "jpeg" });
       imgPath = shot.path;
     }
 
     try {
       const parsed = await this._execVision(visionBin, ["elements", imgPath]);
       const items = Array.isArray(parsed.items) ? parsed.items : [];
-      this.lastOcrItems = items;
+      sess.lastOcrItems = items;
       return {
         ok: true,
+        udid: target,
         ocrMode: parsed.ocrMode || "fast",
         elements: items,
-        pointWidth: this.streamMeta.pointWidth || 393,
-        pointHeight: this.streamMeta.pointHeight || 852,
+        pointWidth: sess.streamMeta.pointWidth || 393,
+        pointHeight: sess.streamMeta.pointHeight || 852,
       };
     } finally {
       if (cleanupTmp && imgPath && fs.existsSync(imgPath)) {
@@ -917,32 +1295,32 @@ export class SimulatorManager {
     }
   }
 
-  // 根据短引用 (@t3) 或屏幕文字 ("登录") 精准定位归一化坐标
   async resolveTargetByTextOrRef({ ref, text, index = 0, udid } = {}) {
+    const target = await this.resolveTargetUDID(udid);
+    const sess = this._getOrCreateSession(target);
+
     if (ref) {
       const normRef = ref.startsWith("@") ? ref.toLowerCase() : `@${ref.toLowerCase()}`;
-      if (!this.lastOcrItems.length) {
-        await this.inspectScreen(udid, { som: false, grid: false });
+      if (!sess.lastOcrItems.length) {
+        await this.inspectScreen(target, { som: false, grid: false });
       }
-      const found = this.lastOcrItems.find((it) => it.ref.toLowerCase() === normRef);
+      const found = sess.lastOcrItems.find((it) => it.ref.toLowerCase() === normRef);
       if (!found) {
-        throw new Error(`未找到引用 ${ref}（请先调用 sim_inspect_screen 或 sim_screenshot(som:true) 刷新元素编号）`);
+        throw new Error(`未在设备 ${target} 上找到引用 ${ref}（请先调用 sim_inspect_screen 刷新该设备的元素编号）`);
       }
       return { x: found.x, y: found.y, matchedText: found.text, ref: found.ref };
     }
 
     if (text) {
-      const { items } = await this.inspectScreen(udid, { som: false, grid: false });
+      const { items } = await this.inspectScreen(target, { som: false, grid: false });
       const needle = text.trim().toLowerCase();
-      // 1. 优先精确匹配
       let matches = items.filter((it) => it.text.trim().toLowerCase() === needle);
-      // 2. 其次子串包含匹配
       if (!matches.length) {
         matches = items.filter((it) => it.text.toLowerCase().includes(needle));
       }
       if (!matches.length) {
         const preview = items.slice(0, 12).map((i) => `${i.ref}:"${i.text}"`).join(", ");
-        throw new Error(`屏幕上未找到文字 "${text}"。当前可见文字：${preview || "(无)"}`);
+        throw new Error(`设备 ${target} 屏幕上未找到文字 "${text}"。当前可见文字：${preview || "(无)"}`);
       }
       const picked = matches[Math.min(Math.max(0, index), matches.length - 1)];
       return { x: picked.x, y: picked.y, matchedText: picked.text, ref: picked.ref };
@@ -951,12 +1329,12 @@ export class SimulatorManager {
     return null;
   }
 
-  // 等待指定文字在屏幕上出现（或消失），类似 Playwright waitForText
   async waitForText({ text, disappear = false, timeoutMs = 8000, intervalMs = 450, udid } = {}) {
+    const target = await this.resolveTargetUDID(udid);
     const start = Date.now();
     const needle = String(text || "").trim().toLowerCase();
     while (Date.now() - start < timeoutMs) {
-      const { items } = await this.inspectScreen(udid, { som: false, grid: false });
+      const { items } = await this.inspectScreen(target, { som: false, grid: false });
       const found = items.find((it) => it.text.toLowerCase().includes(needle));
       if (!disappear && found) {
         return { matched: true, elapsedMs: Date.now() - start, item: found };
@@ -969,85 +1347,91 @@ export class SimulatorManager {
     return { matched: false, elapsedMs: Date.now() - start, item: null };
   }
 
-  // 切换镜像与输入绑定的目标设备
-  async selectDevice(udid) {
-    if (!udid || !UDID_RE.test(udid)) return;
-    this.targetUDID = udid;
-    if (this.captureProc && this.captureProc.stdin && !this.captureProc.killed) {
-      this.captureProc.stdin.write(JSON.stringify({ cmd: "udid", value: udid }) + "\n");
-    }
-    if (this.inputProc && this.inputProc.stdin && !this.inputProc.killed) {
-      this.inputProc.stdin.write(JSON.stringify({ type: "target", udid }) + "\n");
-    }
-  }
+  // ============================================================================
+  // Per-UDID 独立流捕获与 HID 输入进程管理
+  // ============================================================================
 
-  setQuality(q) {
+  setQuality(q, udid = "") {
     const val = Math.min(0.95, Math.max(0.25, Number(q) || 0.68));
     this.quality = val;
-    if (this.captureProc && this.captureProc.stdin && !this.captureProc.killed) {
-      this.captureProc.stdin.write(JSON.stringify({ cmd: "quality", value: val }) + "\n");
+    const key = this._normUdid(udid);
+    const targets = key && this.sessions.has(key) ? [this.sessions.get(key)] : [...this.sessions.values()];
+    for (const sess of targets) {
+      sess.quality = val;
+      if (sess.captureProc && sess.captureProc.stdin && !sess.captureProc.killed) {
+        sess.captureProc.stdin.write(JSON.stringify({ cmd: "quality", value: val }) + "\n");
+      }
     }
   }
 
-  setMaxFps(fps) {
+  setMaxFps(fps, udid = "") {
     const val = Math.min(60, Math.max(5, Number(fps) || 60));
     this.maxFps = val;
-    if (this.captureProc && this.captureProc.stdin && !this.captureProc.killed) {
-      this.captureProc.stdin.write(JSON.stringify({ cmd: "fps", value: val }) + "\n");
+    const key = this._normUdid(udid);
+    const targets = key && this.sessions.has(key) ? [this.sessions.get(key)] : [...this.sessions.values()];
+    for (const sess of targets) {
+      sess.maxFps = val;
+      if (sess.captureProc && sess.captureProc.stdin && !sess.captureProc.killed) {
+        sess.captureProc.stdin.write(JSON.stringify({ cmd: "fps", value: val }) + "\n");
+      }
     }
   }
 
-  setMaxWidth(widthPx) {
-    // 保留 1.15 倍清晰度余量，且最低不低于 540px，确保肉眼画质零妥协
+  setMaxWidth(widthPx, udid = "") {
     const val = widthPx > 0 ? Math.max(540, Math.round(widthPx * 1.15)) : 0;
-    if (Math.abs(val - this.maxWidth) < 40 && this.maxWidth > 0) return;
-    this.maxWidth = val;
-    if (this.captureProc && this.captureProc.stdin && !this.captureProc.killed) {
-      this.captureProc.stdin.write(JSON.stringify({ cmd: "maxWidth", value: val }) + "\n");
+    const key = this._normUdid(udid) || this._normUdid(this.defaultUDID);
+    const sess = key ? this._getOrCreateSession(key) : null;
+    if (!sess) return;
+    if (Math.abs(val - sess.maxWidth) < 40 && sess.maxWidth > 0) return;
+    sess.maxWidth = val;
+    if (sess.captureProc && sess.captureProc.stdin && !sess.captureProc.killed) {
+      sess.captureProc.stdin.write(JSON.stringify({ cmd: "maxWidth", value: val }) + "\n");
     }
   }
 
-  notifyActivity() {
+  notifyActivity(udid = "") {
+    const key = this._normUdid(udid) || this._normUdid(this.defaultUDID);
+    const sess = key ? this.sessions.get(key) : null;
+    if (!sess) return;
     const now = Date.now();
-    // 节流：每 250ms 最多通知一次即可维持满速 60fps
-    if (now - this.lastActivityNotify < 250) return;
-    this.lastActivityNotify = now;
-    if (this.captureProc && this.captureProc.stdin && !this.captureProc.killed) {
-      this.captureProc.stdin.write('{"cmd":"activity"}\n');
+    if (now - sess.lastActivityNotify < 250) return;
+    sess.lastActivityNotify = now;
+    if (sess.captureProc && sess.captureProc.stdin && !sess.captureProc.killed) {
+      sess.captureProc.stdin.write('{"cmd":"activity"}\n');
     }
   }
 
-  // 启动无头帧捕获进程（单飞锁确保全局绝对只有一个 sim-capture 进程）
-  async ensureStreaming() {
-    if (this.captureProc && !this.captureProc.killed) return;
-    if (this._streamingPromise) return this._streamingPromise;
-    this._streamingPromise = this._doStartStreaming().finally(() => {
-      this._streamingPromise = null;
+  // 为指定 UDID 启动专属无头帧捕获进程（若未指定则自动选择有屏健康设备）
+  async ensureStreaming(udid = "") {
+    let target = this._normUdid(udid);
+    if (!target) {
+      target = await this.resolveTargetUDID("");
+    }
+    const sess = this._getOrCreateSession(target);
+    if (sess.captureProc && !sess.captureProc.killed) return sess;
+    if (sess._streamingPromise) return sess._streamingPromise;
+    sess._streamingPromise = this._doStartSessionStreaming(sess).finally(() => {
+      sess._streamingPromise = null;
     });
-    return this._streamingPromise;
+    return sess._streamingPromise;
   }
 
-  async _doStartStreaming() {
-    if (this.captureProc && !this.captureProc.killed) return;
+  async _doStartSessionStreaming(sess) {
+    if (sess.captureProc && !sess.captureProc.killed) return sess;
     const { captureBin } = await this.ensureBinaries();
-    if (this.captureProc && !this.captureProc.killed) return;
+    if (sess.captureProc && !sess.captureProc.killed) return sess;
 
-    const initialMaxW = this.maxWidth > 0 ? this.maxWidth : 820;
+    const initialMaxW = sess.maxWidth > 0 ? sess.maxWidth : 820;
     const args = [
-      "--quality", String(this.quality),
-      "--max-fps", String(this.maxFps),
+      "--udid", sess.udid,
+      "--quality", String(sess.quality),
+      "--max-fps", String(sess.maxFps),
       "--max-width", String(initialMaxW),
     ];
-    if (this.targetUDID) {
-      args.push("--udid", this.targetUDID);
-    }
 
-    const proc = spawn(captureBin, args, {
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    this.captureProc = proc;
+    const proc = spawn(captureBin, args, { stdio: ["pipe", "pipe", "pipe"] });
+    sess.captureProc = proc;
 
-    // 低 GC 帧流解析器：用 chunk 队列按需提取 [u32 BE len][JPEG]，避免高频 Buffer.concat
     const chunks = [];
     let totalBytes = 0;
     let expectedLen = -1;
@@ -1064,11 +1448,8 @@ export class SimulatorManager {
         const take = Math.min(head.length, n - offset);
         head.copy(out, offset, 0, take);
         offset += take;
-        if (take === head.length) {
-          chunks.shift();
-        } else {
-          chunks[0] = head.subarray(take);
-        }
+        if (take === head.length) chunks.shift();
+        else chunks[0] = head.subarray(take);
       }
       totalBytes -= n;
       return out;
@@ -1092,14 +1473,13 @@ export class SimulatorManager {
         if (totalBytes < expectedLen) break;
         const jpeg = readExact(expectedLen);
         expectedLen = -1;
-        this.latestFrame = jpeg;
-        this.latestFrameTime = Date.now();
-        this.frameSeq += 1;
-        this._broadcastFrame(jpeg);
+        sess.latestFrame = jpeg;
+        sess.latestFrameTime = Date.now();
+        sess.frameSeq += 1;
+        this._broadcastFrameToSession(sess, jpeg);
       }
     });
 
-    // 解析 stderr JSON 状态
     let errBuf = "";
     proc.stderr.on("data", (chunk) => {
       errBuf += chunk.toString("utf8");
@@ -1113,10 +1493,11 @@ export class SimulatorManager {
         try {
           const evt = JSON.parse(payload);
           if (evt.type === "stream-started") {
-            this.streamMeta = {
-              ...this.streamMeta,
+            sess.hasNoDisplay = false;
+            sess.streamMeta = {
+              ...sess.streamMeta,
               status: "streaming",
-              deviceUDID: evt.deviceUDID || "",
+              deviceUDID: sess.udid,
               deviceName: evt.deviceName || "iOS Simulator",
               pixelWidth: evt.pixelWidth || 0,
               pixelHeight: evt.pixelHeight || 0,
@@ -1125,122 +1506,105 @@ export class SimulatorManager {
               scale: evt.scale || 3,
               error: "",
             };
-            // 若尚未显式指定 targetUDID，自动锚定到真正有画面输出的健康设备并同步给 HID 输入进程
-            if (evt.deviceUDID && !this.targetUDID) {
-              this.targetUDID = evt.deviceUDID;
-              if (this.inputProc && this.inputProc.stdin && !this.inputProc.killed) {
-                this.inputProc.stdin.write(JSON.stringify({ type: "target", udid: evt.deviceUDID }) + "\n");
-              }
-            }
-            this._broadcastJson({ type: "meta", data: this.streamMeta });
+            if (!this.defaultUDID) this.defaultUDID = sess.udid;
+            this._broadcastJsonToSession(sess, { type: "meta", data: sess.streamMeta });
           } else if (evt.type === "stats") {
-            this.streamMeta.fps = evt.fps || 0;
-            this.streamMeta.frameBytes = evt.frameBytes || 0;
-            this._broadcastJson({ type: "stats", fps: evt.fps, frameBytes: evt.frameBytes });
+            sess.streamMeta.fps = evt.fps || 0;
+            sess.streamMeta.frameBytes = evt.frameBytes || 0;
+            this._broadcastJsonToSession(sess, { type: "stats", fps: evt.fps, frameBytes: evt.frameBytes });
           } else if (evt.type === "no-booted-device") {
-            this.streamMeta.status = "no-booted-device";
-            this.streamMeta.fps = 0;
-            this.latestFrame = null;
-            this._broadcastJson({ type: "meta", data: this.streamMeta });
+            sess.streamMeta.status = "no-booted-device";
+            sess.streamMeta.fps = 0;
+            sess.latestFrame = null;
+            this._broadcastJsonToSession(sess, { type: "meta", data: sess.streamMeta });
           } else if (evt.type === "waiting-display") {
-            this.streamMeta.status = "waiting-display";
-            this._broadcastJson({ type: "meta", data: this.streamMeta });
+            sess.hasNoDisplay = true;
+            sess.streamMeta.status = "waiting-display";
+            this._broadcastJsonToSession(sess, { type: "meta", data: sess.streamMeta });
           } else if (evt.type === "error") {
-            this.streamMeta.status = "error";
-            this.streamMeta.error = evt.message || evt.code;
-            this._broadcastJson({ type: "meta", data: this.streamMeta });
+            sess.streamMeta.status = "error";
+            sess.streamMeta.error = evt.message || evt.code;
+            this._broadcastJsonToSession(sess, { type: "meta", data: sess.streamMeta });
           }
-        } catch {
-          // 忽略非 JSON 日志
-        }
+        } catch {}
       }
     });
 
     proc.on("exit", () => {
-      if (this.captureProc === proc) {
-        this.captureProc = null;
-        this.streamMeta.status = "idle";
+      if (sess.captureProc === proc) {
+        sess.captureProc = null;
+        sess.streamMeta.status = "idle";
       }
     });
+
+    return sess;
   }
 
-  stopCapture() {
-    if (this.captureProc && !this.captureProc.killed) {
-      try { this.captureProc.kill("SIGTERM"); } catch {}
+  // 为指定 UDID 启动专属无头 HID 输入进程（不同模拟器的触摸与键盘完全物理隔离！）
+  async ensureInput(udid = "") {
+    let target = this._normUdid(udid);
+    if (!target) {
+      target = await this.resolveTargetUDID("");
     }
-    this.captureProc = null;
-  }
-
-  // 启动无头 HID 输入进程（单飞锁防止并发启动多个 sim-input）
-  async ensureInput() {
-    if (this.inputProc && !this.inputProc.killed) return;
-    if (this._inputPromise) return this._inputPromise;
-    this._inputPromise = (async () => {
+    const sess = this._getOrCreateSession(target);
+    if (sess.inputProc && !sess.inputProc.killed) return sess;
+    if (sess._inputPromise) return sess._inputPromise;
+    sess._inputPromise = (async () => {
       const { inputBin } = await this.ensureBinaries();
-      if (this.inputProc && !this.inputProc.killed) return;
-      const args = this.targetUDID ? [this.targetUDID] : [];
-      const proc = spawn(inputBin, args, {
-        stdio: ["pipe", "ignore", "pipe"],
-      });
-      this.inputProc = proc;
-      // 持续消费 stderr 避免管道写满阻塞，并记录最新诊断日志
+      if (sess.inputProc && !sess.inputProc.killed) return sess;
+      const proc = spawn(inputBin, [sess.udid], { stdio: ["pipe", "ignore", "pipe"] });
+      sess.inputProc = proc;
       proc.stderr.on("data", (chunk) => {
         const line = chunk.toString("utf8").trim();
-        if (line) this.lastInputLog = line;
+        if (line) sess.lastInputLog = line;
       });
       proc.on("exit", () => {
-        if (this.inputProc === proc) this.inputProc = null;
+        if (sess.inputProc === proc) sess.inputProc = null;
       });
+      return sess;
     })().finally(() => {
-      this._inputPromise = null;
+      sess._inputPromise = null;
     });
-    return this._inputPromise;
+    return sess._inputPromise;
   }
 
-  async sendInput(event) {
+  async sendInput(event, udid = "") {
     if (!event || typeof event !== "object") return;
-    this.notifyActivity();
-    await this.ensureInput();
-    if (this.inputProc && this.inputProc.stdin && !this.inputProc.killed) {
-      this.inputProc.stdin.write(JSON.stringify(event) + "\n");
+    const target = this._normUdid(udid) || (await this.resolveTargetUDID(""));
+    this.notifyActivity(target);
+    const sess = await this.ensureInput(target);
+    if (sess?.inputProc && sess.inputProc.stdin && !sess.inputProc.killed) {
+      sess.inputProc.stdin.write(JSON.stringify(event) + "\n");
     }
   }
 
-  // 输入文本（优先使用 ASCII HID 逐字键入，含中文或特殊字符时自动走剪贴板粘贴）
   async typeText(text, udid) {
     if (!text) return;
+    const target = await this.resolveTargetUDID(udid);
     const isPureAscii = [...text].every((ch) => ASCII_TO_HID.has(ch));
     if (isPureAscii && text.length <= 64) {
       for (const ch of text) {
         const entry = ASCII_TO_HID.get(ch);
         if (!entry) continue;
-        await this.sendInput({
-          type: "key-tap",
-          usage: entry.usage,
-          modifiers: entry.shift ? [225] : [], // 225 = Left Shift
-        });
+        await this.sendInput(
+          { type: "key-tap", usage: entry.usage, modifiers: entry.shift ? [225] : [] },
+          target
+        );
         await new Promise((r) => setTimeout(r, 18));
       }
     } else {
-      // 含中文或长文本：写入模拟器剪贴板并触发 Cmd+V
-      await this.pasteToSimulator(text, udid);
+      await this.pasteToSimulator(text, target);
       await new Promise((r) => setTimeout(r, 60));
-      await this.sendInput({
-        type: "key-tap",
-        usage: 25, // 'v'
-        modifiers: [227], // Left GUI (Command)
-      });
+      await this.sendInput({ type: "key-tap", usage: 25, modifiers: [227] }, target);
     }
   }
 
-  // 触发摇一摇手势 (iOS Simulator 调试菜单常用，如 React Native / Expo Dev Menu)
   async shake(udid) {
     const target = await this.resolveTargetUDID(udid);
     await this._simctl(["spawn", target, "notifyutil", "-p", "com.apple.UIKit.SimulatorShake"], { timeout: 5000 });
-    return { ok: true };
+    return { ok: true, udid: target };
   }
 
-  // 深色 / 浅色外观切换
   async setAppearance(mode, udid) {
     const target = await this.resolveTargetUDID(udid);
     const val = mode === "dark" ? "dark" : "light";
@@ -1251,7 +1615,6 @@ export class SimulatorManager {
   async getAppearance(udid) {
     const target = await this.resolveTargetUDID(udid);
     try {
-      // 严格限制 1.5s 超时：防止半启动或假死模拟器阻塞 open_simulator 面板初始化
       const { stdout } = await this._simctl(["ui", target, "appearance"], { timeout: 1500 });
       return stdout.trim() || "light";
     } catch {
@@ -1259,7 +1622,6 @@ export class SimulatorManager {
     }
   }
 
-  // 统一 simctl 调用入口
   _simctl(args, opts = {}) {
     return execFileAsync("/usr/bin/xcrun", ["simctl", ...args], {
       maxBuffer: 10 * 1024 * 1024,
@@ -1268,11 +1630,8 @@ export class SimulatorManager {
     });
   }
 
-  // 自动清理过期截图与录屏（保护 reviews.json 仍在引用的文件）
   _pruneStorage() {
-    const protectedPaths = new Set(
-      (this.reviews || []).map((r) => r.imagePath).filter(Boolean)
-    );
+    const protectedPaths = new Set((this.reviews || []).map((r) => r.imagePath).filter(Boolean));
     this._pruneDir(this.screenshotDir, 25, protectedPaths);
     this._pruneDir(this.recordingDir, 15, protectedPaths);
   }
@@ -1297,12 +1656,9 @@ export class SimulatorManager {
         if (protectedPaths.has(item.full)) continue;
         try { fs.unlinkSync(item.full); } catch {}
       }
-    } catch {
-      // 忽略目录扫描错误
-    }
+    } catch {}
   }
 
-  // 打开 Deep Link / URL
   async openUrl(url, udid) {
     const clean = String(url || "").trim();
     if (!URL_SCHEME_RE.test(clean)) {
@@ -1313,7 +1669,6 @@ export class SimulatorManager {
     return { ok: true, url: clean, udid: target };
   }
 
-  // 模拟 GPS 定位
   async setLocation(lat, lon, udid) {
     const target = await this.resolveTargetUDID(udid);
     await this._simctl(["location", target, "set", `${lat},${lon}`], { timeout: 5000 });
@@ -1326,21 +1681,14 @@ export class SimulatorManager {
     return { ok: true, udid: target };
   }
 
-  // 状态栏美化（固定 9:41、满电、满信号，适合截图/演示）
   async setStatusBarDemo(enabled, udid) {
     const target = await this.resolveTargetUDID(udid);
     if (enabled) {
       await this._simctl(
         [
           "status_bar", target, "override",
-          "--time", "9:41",
-          "--dataNetwork", "wifi",
-          "--wifiMode", "active",
-          "--wifiBars", "3",
-          "--cellularMode", "active",
-          "--cellularBars", "4",
-          "--batteryState", "charged",
-          "--batteryLevel", "100",
+          "--time", "9:41", "--dataNetwork", "wifi", "--wifiMode", "active", "--wifiBars", "3",
+          "--cellularMode", "active", "--cellularBars", "4", "--batteryState", "charged", "--batteryLevel", "100",
         ],
         { timeout: 5000 }
       );
@@ -1350,7 +1698,6 @@ export class SimulatorManager {
     return { ok: true, enabled, udid: target };
   }
 
-  // 剪贴板同步
   async pasteToSimulator(text, udid) {
     const target = await this.resolveTargetUDID(udid);
     await new Promise((resolve, reject) => {
@@ -1361,7 +1708,7 @@ export class SimulatorManager {
       p.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(err || `pbcopy exited ${code}`))));
       p.stdin.end(text, "utf8");
     });
-    return { ok: true, length: text.length };
+    return { ok: true, length: text.length, udid: target };
   }
 
   async copyFromSimulator(udid) {
@@ -1370,17 +1717,15 @@ export class SimulatorManager {
       maxBuffer: 2 * 1024 * 1024,
       timeout: 4000,
     });
-    return { ok: true, text: stdout };
+    return { ok: true, text: stdout, udid: target };
   }
 
-  // 列出用户已安装 App
   async listApps(udid) {
     const target = await this.resolveTargetUDID(udid);
     const { stdout } = await this._simctl(["listapps", target], {
       maxBuffer: 10 * 1024 * 1024,
       timeout: 8000,
     });
-    // simctl listapps 输出为 OpenStep plist，利用 plutil 转 JSON
     const jsonText = await new Promise((resolve, reject) => {
       const p = spawn("/usr/bin/plutil", ["-convert", "json", "-o", "-", "--", "-"], {
         stdio: ["pipe", "pipe", "pipe"],
@@ -1413,14 +1758,14 @@ export class SimulatorManager {
     if (!BUNDLE_ID_RE.test(String(bundleId || ""))) throw new Error("无效的 Bundle ID");
     const target = await this.resolveTargetUDID(udid);
     const { stdout } = await this._simctl(["launch", target, bundleId]);
-    return { ok: true, bundleId, output: stdout.trim() };
+    return { ok: true, bundleId, udid: target, output: stdout.trim() };
   }
 
   async terminateApp(bundleId, udid) {
     if (!BUNDLE_ID_RE.test(String(bundleId || ""))) throw new Error("无效的 Bundle ID");
     const target = await this.resolveTargetUDID(udid);
     await this._simctl(["terminate", target, bundleId]);
-    return { ok: true, bundleId };
+    return { ok: true, bundleId, udid: target };
   }
 
   async installApp(appPath, udid) {
@@ -1429,21 +1774,18 @@ export class SimulatorManager {
     return { ok: true, appPath, udid: target };
   }
 
-  // 高清截图（兼容双屏/折叠屏等无 'default' display port 的设备，自动降级 --display=internal 或 IOSurface 实时帧）
   async takeScreenshot(udid, { format = "png" } = {}) {
     const target = await this.resolveTargetUDID(udid);
+    const sess = this._getOrCreateSession(target);
     const id = `shot-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
     let ext = format === "jpeg" ? "jpg" : "png";
     let filePath = path.join(this.screenshotDir, `${id}.${ext}`);
     let mimeType = format === "jpeg" ? "image/jpeg" : "image/png";
 
     try {
-      await this._simctl(["io", target, "screenshot", `--type=${format}`, filePath], {
-        timeout: 15_000,
-      });
+      await this._simctl(["io", target, "screenshot", `--type=${format}`, filePath], { timeout: 15_000 });
     } catch (err) {
       const msg = String(err?.stderr || err?.message || "");
-      // 兼容双屏/折叠屏设备（如 iPhone Duo）无 'default' display port 的情况
       if (msg.includes("display port") || msg.includes("Invalid argument")) {
         let recovered = false;
         for (const disp of ["internal", "external"]) {
@@ -1456,16 +1798,15 @@ export class SimulatorManager {
           } catch {}
         }
         if (!recovered) {
-          // 终极兜底：直接使用 CoreSimulator IOSurface 实时流帧（支持任意多屏设备）
-          await this.ensureStreaming().catch(() => {});
-          if (!this.latestFrame) {
+          await this.ensureStreaming(target).catch(() => {});
+          if (!sess.latestFrame) {
             await new Promise((r) => setTimeout(r, 900));
           }
-          if (!this.latestFrame) throw err;
+          if (!sess.latestFrame) throw err;
           ext = "jpg";
           mimeType = "image/jpeg";
           filePath = path.join(this.screenshotDir, `${id}.jpg`);
-          fs.writeFileSync(filePath, this.latestFrame);
+          fs.writeFileSync(filePath, sess.latestFrame);
         }
       } else {
         throw err;
@@ -1478,7 +1819,7 @@ export class SimulatorManager {
       path: filePath,
       mimeType,
       udid: target,
-      deviceName: this.streamMeta.deviceName || target,
+      deviceName: sess.streamMeta.deviceName || target,
       timestamp: Date.now(),
       size: bytes.length,
     };
@@ -1491,7 +1832,6 @@ export class SimulatorManager {
     return { ...meta, base64: bytes.toString("base64") };
   }
 
-  // 保存前端渲染的带标注截图（PNG data URL -> 文件），返回可给模型读取的 resource URI
   saveAnnotatedImage(dataUrl, label = "annotated") {
     const match = /^data:(image\/(?:png|jpeg));base64,(.+)$/.exec(dataUrl || "");
     if (!match) throw new Error("无效的图片数据格式");
@@ -1501,19 +1841,11 @@ export class SimulatorManager {
     const filePath = path.join(this.screenshotDir, `${id}.${ext}`);
     const bytes = Buffer.from(match[2], "base64");
     fs.writeFileSync(filePath, bytes);
-    const meta = {
-      id,
-      path: filePath,
-      mimeType,
-      label,
-      timestamp: Date.now(),
-      size: bytes.length,
-    };
+    const meta = { id, path: filePath, mimeType, label, timestamp: Date.now(), size: bytes.length };
     this.savedScreenshots.set(id, meta);
     return meta;
   }
 
-  // 读取近期模拟器系统/应用日志
   async getRecentLogs(udid, { processName = "", lastSeconds = 30, limit = 80 } = {}) {
     const target = await this.resolveTargetUDID(udid);
     const args = [
@@ -1532,14 +1864,11 @@ export class SimulatorManager {
     return lines.slice(-limit).join("\n");
   }
 
-  // 优雅退出清理子进程
   dispose() {
-    this._cancelIdleStop();
-    this.stopCapture();
-    if (this.inputProc && !this.inputProc.killed) {
-      try { this.inputProc.kill("SIGTERM"); } catch {}
+    for (const u of [...this.sessions.keys()]) {
+      this._stopSession(u, { closeInput: true });
     }
-    this.inputProc = null;
+    this.sessions.clear();
     if (this.wss) {
       try { this.wss.close(); } catch {}
     }

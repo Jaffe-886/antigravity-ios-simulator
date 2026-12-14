@@ -20,8 +20,13 @@ const state = {
   wsUrl: "",
   ws: null,
   wsConnected: false,
+  pinnedUdid: "", // 当前窗口面板独立锁定的模拟器 UDID（与同机其他项目窗口完全隔离）
+  viewerCounts: {},
   preflight: null,
   devices: [],
+  newSimNameDraft: "",
+  newSimPreSlim: true,
+  createBusy: false,
   streamMeta: { status: "idle", deviceUDID: "", deviceName: "", pixelWidth: 0, pixelHeight: 0, pointWidth: 0, pointHeight: 0, scale: 3, fps: 0 },
   hasRenderedFrame: false,
   busyLabel: "",
@@ -128,20 +133,41 @@ async function init() {
   else updateSlots();
 }
 
+function subscribeWsDevice(udid) {
+  if (!udid) return;
+  if (state.wsConnected && state.ws?.readyState === 1) {
+    state.ws.send(JSON.stringify({ type: "subscribe", udid }));
+    reportViewportWidth(true);
+  }
+}
+
 function applySnapshot(snap) {
   if (!snap) return;
-  const prevUDID = state.streamMeta.deviceUDID;
+  const prevUDID = state.pinnedUdid || state.streamMeta.deviceUDID;
+  const incomingUdid = snap.activeUDID || snap.streamMeta?.deviceUDID || "";
+  if (incomingUdid && (!state.pinnedUdid || snap._forcePin)) {
+    state.pinnedUdid = incomingUdid;
+  }
+  if (Array.isArray(snap.devices)) {
+    state.devices = snap.devices;
+    // 若当前锁定设备已关机或被删除，自动回退到快照建议的活跃设备
+    const stillBooted = state.devices.some((d) => d.state === "Booted" && d.udid === state.pinnedUdid);
+    if (!stillBooted) {
+      state.pinnedUdid = incomingUdid && state.devices.some((d) => d.state === "Booted" && d.udid === incomingUdid)
+        ? incomingUdid
+        : (state.devices.find((d) => d.state === "Booted")?.udid || "");
+    }
+  }
   if (snap.wsUrl && snap.wsUrl !== state.wsUrl) {
     state.wsUrl = snap.wsUrl;
     wsRetryCount = 0;
     connectWebSocket();
+  } else if (state.pinnedUdid && state.pinnedUdid !== prevUDID) {
+    state.hasRenderedFrame = false;
+    subscribeWsDevice(state.pinnedUdid);
   }
   if (snap.preflight) state.preflight = snap.preflight;
-  if (Array.isArray(snap.devices)) state.devices = snap.devices;
-  if (snap.streamMeta) {
-    if (snap.streamMeta.deviceUDID && prevUDID && snap.streamMeta.deviceUDID !== prevUDID) {
-      state.hasRenderedFrame = false;
-    }
+  if (snap.streamMeta && (!state.pinnedUdid || !snap.streamMeta.deviceUDID || snap.streamMeta.deviceUDID === state.pinnedUdid)) {
     state.streamMeta = { ...state.streamMeta, ...snap.streamMeta };
   }
   if (typeof snap.maxFps === "number") {
@@ -156,7 +182,7 @@ function applySnapshot(snap) {
 
 async function refreshState() {
   try {
-    const res = await callTool("app_get_state");
+    const res = await callTool("app_get_state", { udid: state.pinnedUdid || undefined });
     if (res?.structuredContent) applySnapshot(res.structuredContent);
   } catch (err) {
     showToast(`刷新状态失败: ${err?.message || err}`);
@@ -171,7 +197,10 @@ function connectWebSocket() {
   if (!state.wsUrl) return;
   if (state.ws) { try { state.ws.close(); } catch {} state.ws = null; }
   try {
-    const ws = new WebSocket(state.wsUrl);
+    const targetUrl = state.pinnedUdid
+      ? `${state.wsUrl}${state.wsUrl.includes("?") ? "&" : "?"}udid=${encodeURIComponent(state.pinnedUdid)}`
+      : state.wsUrl;
+    const ws = new WebSocket(targetUrl);
     ws.binaryType = "blob";
     state.ws = ws;
 
@@ -179,6 +208,7 @@ function connectWebSocket() {
       state.wsConnected = true;
       wsRetryCount = 0;
       fallbackRunning = false;
+      if (state.pinnedUdid) subscribeWsDevice(state.pinnedUdid);
       updateTopbarTelemetry();
       reportViewportWidth(true);
     };
@@ -188,6 +218,9 @@ function connectWebSocket() {
         try {
           const msg = JSON.parse(event.data);
           if (msg.type === "meta" && msg.data) {
+            if (!state.pinnedUdid && msg.data.deviceUDID) {
+              state.pinnedUdid = msg.data.deviceUDID;
+            }
             const prevStatus = state.streamMeta.status;
             const prevUdid = state.streamMeta.deviceUDID;
             if (msg.data.deviceUDID && prevUdid && msg.data.deviceUDID !== prevUdid) {
@@ -196,6 +229,9 @@ function connectWebSocket() {
             state.streamMeta = { ...state.streamMeta, ...msg.data };
             if (prevStatus !== state.streamMeta.status) updateSlots();
             else updateTopbarTelemetry();
+          } else if (msg.type === "viewers" && msg.counts) {
+            state.viewerCounts = msg.counts;
+            if (state.devicesPopoverOpen) updateSlots();
           } else if (msg.type === "stats") {
             state.streamMeta.fps = msg.fps || 0;
             updateTopbarTelemetry();
@@ -236,7 +272,11 @@ function startFallbackLoop() {
       try {
         const rect = canvasEl?.getBoundingClientRect();
         const vw = rect?.width ? Math.ceil(rect.width * (window.devicePixelRatio || 2)) : 0;
-        const res = await callTool("app_get_frame", { sinceSeq: lastRpcFrameSeq, viewportWidth: vw || undefined });
+        const res = await callTool("app_get_frame", {
+          udid: state.pinnedUdid || undefined,
+          sinceSeq: lastRpcFrameSeq,
+          viewportWidth: vw || undefined,
+        });
         const d = res?.structuredContent;
         if (d?.wsUrl && d.wsUrl !== state.wsUrl) {
           state.wsUrl = d.wsUrl;
@@ -343,20 +383,22 @@ function reportViewportWidth(force) {
   const pw = Math.ceil(rect.width * (window.devicePixelRatio || 2));
   if (!force && Math.abs(pw - lastReportedWidth) < 40) return;
   lastReportedWidth = pw;
-  state.ws.send(JSON.stringify({ type: "viewport", width: pw }));
+  state.ws.send(JSON.stringify({ type: "viewport", width: pw, udid: state.pinnedUdid || undefined }));
 }
 
 function sendInput(event) {
+  const udid = state.pinnedUdid || state.streamMeta.deviceUDID || undefined;
   if (state.wsConnected && state.ws?.readyState === 1) {
-    state.ws.send(JSON.stringify({ type: "input", event }));
+    state.ws.send(JSON.stringify({ type: "input", udid, event }));
   } else {
-    callTool("app_send_input", { event }).catch(() => {});
+    callTool("app_send_input", { udid, event }).catch(() => {});
   }
 }
 
 async function runDeviceAction(action, payload = {}) {
   try {
-    const res = await callTool("app_device_action", { action, payload });
+    const udid = state.pinnedUdid || state.streamMeta.deviceUDID || undefined;
+    const res = await callTool("app_device_action", { action, udid, payload });
     return res?.structuredContent;
   } catch (err) {
     showToast(`操作失败: ${err?.message || err}`);
@@ -420,6 +462,7 @@ function archiveCurrentPageIfNeeded() {
     strokes: [...state.strokes],
     strokeCount: state.strokes.length,
     deviceName: state.streamMeta.deviceName || "iOS Simulator",
+    deviceUDID: state.pinnedUdid || state.streamMeta.deviceUDID || "",
     appearance: state.appearance,
     pointWidth: state.streamMeta.pointWidth || 393,
     pointHeight: state.streamMeta.pointHeight || 852,
@@ -457,6 +500,7 @@ function buildAllPagesBundle() {
       items: [...state.annotations],
       strokeCount: state.strokes.length,
       deviceName: state.streamMeta.deviceName || "iOS Simulator",
+      deviceUDID: state.pinnedUdid || state.streamMeta.deviceUDID || "",
       appearance: state.appearance,
       pointWidth: state.streamMeta.pointWidth || 393,
       pointHeight: state.streamMeta.pointHeight || 852,
@@ -490,7 +534,7 @@ async function sendOrAttachAnnotations(asContext) {
       state.strokes = [];
       state.annotateMode = false;
       state.paused = false;
-      callTool("app_sync_annotations", { annotations: [] }).catch(() => {});
+      callTool("app_sync_annotations", { udid: state.pinnedUdid || undefined, annotations: [] }).catch(() => {});
       showToast(`已将 ${pages.length} 个页面的标注发送至对话`);
       updateSlots();
     }
@@ -509,6 +553,7 @@ async function saveCurrentToReviewList() {
       items: state.annotations,
       strokeCount: state.strokes.length,
       deviceName: state.streamMeta.deviceName || "iOS Simulator",
+      deviceUDID: state.pinnedUdid || state.streamMeta.deviceUDID || "",
       appearance: state.appearance,
     });
     if (res?.structuredContent?.reviews) state.reviews = res.structuredContent.reviews;
@@ -516,7 +561,7 @@ async function saveCurrentToReviewList() {
     state.strokes = [];
     state.paused = false;
     state.annotateMode = false;
-    callTool("app_sync_annotations", { annotations: [] }).catch(() => {});
+    callTool("app_sync_annotations", { udid: state.pinnedUdid || undefined, annotations: [] }).catch(() => {});
     showToast("已加入持久化评审清单");
     updateSlots();
   } catch (err) {
@@ -531,6 +576,7 @@ async function sendOpenReviewsToAI(asContext) {
   const links = [];
   openList.forEach((rev, i) => {
     lines.push(`#### 页面 ${i + 1}：${rev.title}（${rev.deviceName} · ${rev.appearance}）`);
+    if (rev.deviceUDID) lines.push(`- 目标模拟器 UDID：\`${rev.deviceUDID}\`（多开并行时请在工具中传此 \`udid\`）`);
     if (rev.imagePath) lines.push(`- 标注截图：\`${rev.imagePath}\``);
     if (rev.strokeCount) lines.push(`- 含 ${rev.strokeCount} 处手绘/箭头涂鸦指引`);
     for (const it of rev.items || []) lines.push(`  - **${it.tag ? `[${it.tag}] ` : ""}#${it.index}**：${it.comment}`);
@@ -661,7 +707,7 @@ function updateTopbarTelemetry() {
 function updateSlots() {
   const booted = state.devices.filter((d) => d.state === "Booted");
   const shutdown = state.devices.filter((d) => d.state !== "Booted");
-  const activeUDID = state.streamMeta.deviceUDID || (booted[0]?.udid ?? "");
+  const activeUDID = state.pinnedUdid || state.streamMeta.deviceUDID || (booted[0]?.udid ?? "");
   const isStreaming = state.streamMeta.status === "streaming";
   const hasBooted = booted.length > 0 || isStreaming;
   const isSlimActive = Boolean(state.slimInfo?.isSlim);
@@ -801,8 +847,24 @@ function updateSlots() {
       { id: "health", label: "健康" },
     ];
     popHtml += `<div class="popover-card left">
-      <div class="popover-head"><strong>已开启 ${booted.length} 台模拟器</strong><div style="display:flex;gap:5px;">${booted.length > 1 ? `<button id="btn-shutdown-others" class="danger-btn">关闭其他 (${booted.length - 1})</button>` : ""}<button id="btn-close-devices-pop" class="icon-btn" style="height:22px;min-width:22px;">×</button></div></div>
-      ${booted.length ? booted.map((d) => `<div class="item-row"><div style="min-width:0;flex:1;"><div style="font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">● ${escapeHtml(d.name)} ${d.udid === activeUDID ? '<span style="color:var(--success-text);font-size:10px;">(当前)</span>' : ""}</div><div style="font-size:10.5px;color:var(--text-tertiary);">${escapeHtml(d.osVersion)}${d.udid === activeUDID && procText ? ` · ${procText}` : ""}</div></div><div style="display:flex;gap:4px;">${d.udid !== activeUDID ? `<button class="pill-btn" data-dev-switch="${d.udid}">切换</button>` : ""}<button class="pill-btn" data-dev-shutdown="${d.udid}">关闭</button><button class="danger-btn" data-dev-delete="${d.udid}">${state.confirmDeleteUdid === d.udid ? "确认?" : "删除"}</button></div></div>`).join("") : `<div style="color:var(--text-tertiary);font-size:11px;">当前无运行中的模拟器</div>`}
+      <div class="popover-head"><strong>已开启 ${booted.length} 台模拟器（多窗口独立隔离）</strong><div style="display:flex;gap:5px;">${booted.length > 1 ? `<button id="btn-shutdown-others" class="danger-btn" title="自动保护其他项目窗口正在投屏的设备">关闭闲置</button>` : ""}<button id="btn-close-devices-pop" class="icon-btn" style="height:22px;min-width:22px;">×</button></div></div>
+      ${booted.length ? booted.map((d) => {
+        const isCur = d.udid === activeUDID;
+        const totalViews = state.viewerCounts[d.udid] ?? d.viewerCount ?? 0;
+        const otherViews = Math.max(0, totalViews - (isCur && state.wsConnected ? 1 : 0));
+        const projs = d.boundProjects?.length ? ` · 绑定: ${escapeHtml(d.boundProjects.join(","))}` : "";
+        return `<div class="item-row"><div style="min-width:0;flex:1;"><div style="font-weight:500;display:flex;align-items:center;gap:5px;overflow:hidden;"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">● ${escapeHtml(d.name)}</span>${isCur ? '<span style="color:var(--success-text);font-size:10px;flex-shrink:0;">(当前窗口)</span>' : ""}${otherViews > 0 ? `<span class="review-tag in-use" title="另一项目窗口正在实时投屏此模拟器">另一窗口使用中</span>` : ""}</div><div style="font-size:10.5px;color:var(--text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(d.osVersion)}${isCur && procText ? ` · ${procText}` : ""}${projs}</div></div><div style="display:flex;gap:4px;">${!isCur ? `<button class="pill-btn" data-dev-switch="${d.udid}">在此窗口打开</button>` : ""}<button class="pill-btn" data-dev-shutdown="${d.udid}">关闭</button><button class="danger-btn" data-dev-delete="${d.udid}">${state.confirmDeleteUdid === d.udid ? "确认?" : "删除"}</button></div></div>`;
+      }).join("") : `<div style="color:var(--text-tertiary);font-size:11px;">当前无运行中的模拟器</div>`}
+      <div class="review-card" style="gap:6px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong style="font-size:11.5px;">➕ 新建项目专属模拟器</strong>
+          <button id="btn-toggle-preslim" class="pill-btn ${state.newSimPreSlim ? "active" : ""}" style="height:20px;padding:0 6px;font-size:10px;" title="首次开机前预写入瘦身规则，开机即享 ~0.9GB 超低内存">⚡ 开机即瘦身</button>
+        </div>
+        <div style="display:flex;gap:5px;">
+          <input id="input-new-sim-name" class="text-input" style="height:25px;font-size:11px;" value="${escapeHtml(state.newSimNameDraft)}" placeholder="如：iPhone · 第二个项目" />
+          <button id="btn-create-sim" class="icon-btn primary" style="height:25px;padding:0 10px;" ${state.createBusy ? "disabled" : ""}>${state.createBusy ? "创建中..." : "新建并切换"}</button>
+        </div>
+      </div>
       <div class="review-card" style="gap:6px;">
         <div style="display:flex;justify-content:space-between;align-items:center;">
           <strong style="font-size:11.5px;">⚡ 模拟器极速瘦身</strong>
@@ -910,7 +972,7 @@ function updateSlots() {
         inp.setSelectionRange(inp.value.length, inp.value.length);
       }
     }, 15);
-  } else if (activeId === "input-deeplink" || activeId === "input-text" || activeId === "input-rec-note" || activeId === "ann-comment-input") {
+  } else if (activeId === "input-deeplink" || activeId === "input-text" || activeId === "input-rec-note" || activeId === "ann-comment-input" || activeId === "input-new-sim-name") {
     const restored = document.getElementById(activeId);
     if (restored) {
       restored.focus();
@@ -1293,12 +1355,18 @@ function bindSlotEvents() {
   const on = (id, fn) => { const el = document.getElementById(id); if (el) el.onclick = fn; };
 
   const switchOrBootDevice = async (udid, boot) => {
-    state.busyLabel = boot ? "正在启动 iOS 模拟器..." : "正在切换模拟器画面...";
+    state.busyLabel = boot ? "正在启动 iOS 模拟器..." : "正在切换此窗口画面...";
     state.hasRenderedFrame = false;
+    if (udid) {
+      state.pinnedUdid = udid;
+      subscribeWsDevice(udid);
+    }
     updateSlots();
     try {
       const res = await callTool("app_select_device", { udid, boot });
-      if (res?.structuredContent) applySnapshot(res.structuredContent);
+      if (res?.structuredContent) {
+        applySnapshot({ ...res.structuredContent, _forcePin: true });
+      }
     } catch (e) {
       showToast(`切换设备失败: ${e?.message || e}`);
     } finally {
@@ -1330,7 +1398,7 @@ function bindSlotEvents() {
     showToast(hardReboot ? "正在强制重启假死模拟器..." : "正在刷新画面连接...");
     wsRetryCount = 0;
     try {
-      const res = await callTool("app_refresh", { hardReboot });
+      const res = await callTool("app_refresh", { hardReboot, udid: state.pinnedUdid || undefined });
       if (res?.structuredContent) applySnapshot(res.structuredContent);
       connectWebSocket();
     } catch (e) {
@@ -1355,9 +1423,46 @@ function bindSlotEvents() {
   });
   on("btn-close-devices-pop", () => { state.devicesPopoverOpen = false; updateSlots(); });
   on("btn-shutdown-others", async () => {
-    const res = await callTool("app_shutdown_others");
-    if (res?.structuredContent) { applySnapshot(res.structuredContent); showToast(`已关闭 ${res.structuredContent.closedCount || 0} 台其他模拟器`); }
+    const res = await callTool("app_shutdown_others", { keepUdid: state.pinnedUdid || undefined });
+    if (res?.structuredContent) {
+      applySnapshot(res.structuredContent);
+      const closed = res.structuredContent.closedCount || 0;
+      const prot = res.structuredContent.protectedCount || 0;
+      showToast(prot > 0 ? `已关闭 ${closed} 台闲置设备（已保护 ${prot} 台其他窗口使用中的设备）` : `已关闭 ${closed} 台其他闲置模拟器`);
+    }
   });
+
+  // 一键新建开机即瘦身的项目专属模拟器
+  const newSimInput = document.getElementById("input-new-sim-name");
+  if (newSimInput) newSimInput.oninput = () => { state.newSimNameDraft = newSimInput.value; };
+  on("btn-toggle-preslim", () => { state.newSimPreSlim = !state.newSimPreSlim; updateSlots(); });
+  const doCreateSim = async () => {
+    if (state.createBusy) return;
+    const name = (newSimInput?.value || state.newSimNameDraft).trim();
+    state.createBusy = true;
+    state.busyLabel = "正在新建并启动项目专属模拟器...";
+    state.hasRenderedFrame = false;
+    updateSlots();
+    showToast(state.newSimPreSlim ? "正在新建极速瘦身模拟器并启动..." : "正在新建模拟器并启动...");
+    try {
+      const res = await callTool("app_create_device", { name, preSlim: state.newSimPreSlim, boot: true });
+      if (res?.structuredContent) {
+        state.newSimNameDraft = "";
+        state.devicesPopoverOpen = false;
+        applySnapshot({ ...res.structuredContent, _forcePin: true });
+        if (state.pinnedUdid) subscribeWsDevice(state.pinnedUdid);
+        showToast(`已切换到新建模拟器：${res.structuredContent.createdDevice?.device?.name || "新设备"}`);
+      }
+    } catch (e) {
+      showToast(`新建模拟器失败: ${e?.message || e}`);
+    } finally {
+      state.createBusy = false;
+      state.busyLabel = "";
+      updateSlots();
+    }
+  };
+  on("btn-create-sim", doCreateSim);
+  if (newSimInput) newSimInput.onkeydown = (e) => e.key === "Enter" && doCreateSim();
 
   // 一键极速瘦身 / 恢复原厂
   const runSlim = async (enable) => {
@@ -1367,7 +1472,11 @@ function bindSlotEvents() {
     updateSlots();
     showToast(enable ? "正在瘦身并重启模拟器，请稍候..." : "正在恢复原厂后台服务并重启...");
     try {
-      const res = await callTool("app_slim_device", { enable, exceptCategories: state.slimKeepCats });
+      const res = await callTool("app_slim_device", {
+        enable,
+        exceptCategories: state.slimKeepCats,
+        udid: state.pinnedUdid || undefined,
+      });
       if (res?.structuredContent) {
         applySnapshot(res.structuredContent);
         const sr = res.structuredContent.slimResult;
@@ -1421,7 +1530,7 @@ function bindSlotEvents() {
     state.inspectLoading = true;
     updateSlots();
     try {
-      const res = await callTool("app_inspect_elements");
+      const res = await callTool("app_inspect_elements", { udid: state.pinnedUdid || undefined });
       state.uiElements = res?.structuredContent?.elements || [];
       showToast(`已识别 ${state.uiElements.length} 个 UI 元素`);
     } catch (e) { showToast(`扫描失败: ${e.message}`); }
@@ -1491,7 +1600,7 @@ function bindSlotEvents() {
     await navigator.clipboard?.writeText(md).catch(() => {});
     showToast("标注 Markdown 已复制到剪贴板");
   });
-  on("btn-ann-clear", () => { state.archivedPages = []; state.annotations = []; state.strokes = []; state.pendingAnn = null; callTool("app_sync_annotations", { annotations: [] }).catch(() => {}); updateSlots(); });
+  on("btn-ann-clear", () => { state.archivedPages = []; state.annotations = []; state.strokes = []; state.pendingAnn = null; callTool("app_sync_annotations", { udid: state.pinnedUdid || undefined, annotations: [] }).catch(() => {}); updateSlots(); });
 
   // 评论确认/二次编辑浮窗
   const annInput = document.getElementById("ann-comment-input");
@@ -1511,7 +1620,7 @@ function bindSlotEvents() {
     const baseIdx = state.archivedPages.reduce((s, p) => s + (p.items?.length || 0), 0);
     state.annotations = state.annotations.filter((a) => a.id !== targetId).map((a, i) => ({ ...a, index: baseIdx + i + 1 }));
     if (state.pendingAnn?.editingId === targetId) state.pendingAnn = null;
-    callTool("app_sync_annotations", { annotations: state.annotations }).catch(() => {});
+    callTool("app_sync_annotations", { udid: state.pinnedUdid || undefined, annotations: state.annotations }).catch(() => {});
     updateSlots();
   };
   const commitAnn = () => {
@@ -1528,7 +1637,7 @@ function bindSlotEvents() {
       state.annotations.push({ ...clean, comment: finalComment });
     }
     state.pendingAnn = null;
-    callTool("app_sync_annotations", { annotations: state.annotations }).catch(() => {});
+    callTool("app_sync_annotations", { udid: state.pinnedUdid || undefined, annotations: state.annotations }).catch(() => {});
     updateSlots();
   };
   on("ann-confirm", commitAnn);
@@ -1556,8 +1665,14 @@ function bindSlotEvents() {
   on("btn-screenshot", async () => {
     const res = await runDeviceAction("screenshot");
     if (res?.ok && state.canUpdateContext && res.uri) {
-      await app.updateModelContext({ content: [{ type: "resource_link", uri: res.uri, name: `iOS 截图 (${res.deviceName})`, mimeType: "image/png" }] }).catch(() => {});
-      showToast("高清截图已附着到输入框上下文");
+      const shotText = `iOS 模拟器高清截图（设备: ${res.deviceName} · UDID: \`${res.udid || state.pinnedUdid}\`）`;
+      await app.updateModelContext({
+        content: [
+          { type: "text", text: shotText, _meta: { "com.google.antigravity/ui": { label: `iOS 截图 (${res.deviceName})` } } },
+          { type: "resource_link", uri: res.uri, name: `iOS 截图 (${res.deviceName})`, mimeType: "image/png" },
+        ],
+      }).catch(() => {});
+      showToast("高清截图与设备 UDID 已附着到输入框上下文");
     } else if (res?.ok) showToast(`截图已保存: ${res.path}`);
   });
   on("btn-toolbox", async () => {
@@ -1659,12 +1774,12 @@ function bindSlotEvents() {
   }));
   document.querySelectorAll("[data-dev-switch]").forEach((b) => (b.onclick = () => { state.devicesPopoverOpen = false; switchOrBootDevice(b.dataset.devSwitch, false); }));
   document.querySelectorAll("[data-dev-boot]").forEach((b) => (b.onclick = () => { state.devicesPopoverOpen = false; switchOrBootDevice(b.dataset.devBoot, true); }));
-  document.querySelectorAll("[data-dev-shutdown]").forEach((b) => (b.onclick = async () => { const r = await callTool("app_shutdown_device", { udid: b.dataset.devShutdown }); if (r?.structuredContent) applySnapshot(r.structuredContent); }));
+  document.querySelectorAll("[data-dev-shutdown]").forEach((b) => (b.onclick = async () => { const r = await callTool("app_shutdown_device", { udid: b.dataset.devShutdown, activeUdid: state.pinnedUdid || undefined }); if (r?.structuredContent) applySnapshot(r.structuredContent); }));
   document.querySelectorAll("[data-dev-delete]").forEach((b) => (b.onclick = async () => {
     const u = b.dataset.devDelete;
     if (state.confirmDeleteUdid !== u) { state.confirmDeleteUdid = u; updateSlots(); return; }
     state.confirmDeleteUdid = "";
-    const r = await callTool("app_delete_device", { udid: u });
+    const r = await callTool("app_delete_device", { udid: u, activeUdid: state.pinnedUdid || undefined });
     if (r?.structuredContent) { applySnapshot(r.structuredContent); showToast("已删除该模拟器"); }
   }));
   document.querySelectorAll("[data-rev-toggle]").forEach((b) => (b.onclick = async () => { const r = await callTool("app_review_manage", { action: "toggle", id: b.dataset.revToggle }); if (r?.structuredContent?.reviews) { state.reviews = r.structuredContent.reviews; updateSlots(); } }));
